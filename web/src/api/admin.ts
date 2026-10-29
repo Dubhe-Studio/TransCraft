@@ -1,5 +1,13 @@
 import { del, get, post, put } from './client'
 import type { AdminUser, InviteCode, SiteGroup, SiteGroupInput, UserRole } from './types'
+import type { WeblateMigrationJob } from './migration'
+
+export function latestWeblateMigrationJob(): Promise<WeblateMigrationJob | null> {
+  return get<WeblateMigrationJob | null>('/admin/migrations/weblate/jobs/latest')
+}
+export function weblateMigrationJob(id: string): Promise<WeblateMigrationJob> {
+  return get<WeblateMigrationJob>(`/admin/migrations/weblate/jobs/${encodeURIComponent(id)}`)
+}
 
 export function adminUsers(): Promise<AdminUser[]> {
   return get<AdminUser[]>('/admin/users')

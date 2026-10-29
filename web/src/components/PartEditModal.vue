@@ -112,6 +112,7 @@ function close() {
     :title="$t('part.edit_title')"
     :ok-loading="submitting"
     :on-before-ok="submit"
+    modal-class="part-edit"
     @cancel="close"
   >
     <a-form :model="form" layout="vertical">
@@ -174,7 +175,7 @@ function close() {
   </a-modal>
 </template>
 
-<style scoped lang="scss">
+<style lang="scss">
 .part-edit {
   &__group-title {
     margin: 8px 0 12px;

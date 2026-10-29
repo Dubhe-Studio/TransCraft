@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Message } from '@arco-design/web-vue'
 import {
@@ -14,11 +15,22 @@ import {
   updateUserRole,
 } from '../api/admin'
 import { siteLinks, updateSiteLinks } from '../api/site'
+import WeblateMigration from '../components/WeblateMigration.vue'
 import { formatDate } from '../format'
 import { useLocaleStore } from '@/i18n'
 import type { AdminUser, InviteCode, SiteGroup, SiteGroupInput, SiteLinks, UserRole } from '../api/types'
 
 const { t } = useI18n()
+const route = useRoute()
+const router = useRouter()
+const tabKeys = ['users', 'invites', 'groups', 'weblate-migration', 'site-links']
+const activeTab = computed({
+  get: () => tabKeys.includes(String(route.query.tab)) ? String(route.query.tab) : 'users',
+  set: (key: string | number) => {
+    const tab = String(key)
+    void router.replace({ query: tab === 'users' ? {} : { ...route.query, tab } })
+  },
+})
 
 const localeStore = useLocaleStore()
 
@@ -175,7 +187,7 @@ async function confirmDeleteGroup(group: SiteGroup) {
         </template>
       </a-result>
 
-      <a-tabs v-else default-active-key="users">
+      <a-tabs v-else v-model:active-key="activeTab">
         <a-tab-pane key="users" :title="$t('admin.tab_users')">
           <a-table :data="userList" :pagination="false">
             <template #columns>
@@ -276,6 +288,10 @@ async function confirmDeleteGroup(group: SiteGroup) {
               </a-table-column>
             </template>
           </a-table>
+        </a-tab-pane>
+
+        <a-tab-pane key="weblate-migration" :title="$t('migration.tab')">
+          <WeblateMigration />
         </a-tab-pane>
 
         <a-tab-pane key="site-links" :title="$t('admin.tab_site_links')">

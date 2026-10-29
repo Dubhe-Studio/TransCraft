@@ -22,3 +22,14 @@ body[arco-theme='dark'] {
 * {
   box-sizing: border-box;
 }
+
+.suggestions-modal .arco-modal {
+  margin-top: 24px;
+  margin-bottom: 24px;
+  max-height: calc(100vh - 48px);
+}
+
+.suggestions-modal .arco-modal-body {
+  max-height: calc(100vh - 160px);
+  overflow-y: auto;
+}

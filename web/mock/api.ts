@@ -28,6 +28,7 @@ import type {
   UserProfile,
   UserPublicProfile,
 } from '../src/api/types.ts'
+import type { WeblateMigrationJob } from '../src/api/migration.ts'
 
 // 使用 admin 角色以便开发时能看到全部菜单项
 const demoUser: UserProfile = {
@@ -41,10 +42,13 @@ const demoUser: UserProfile = {
 }
 
 // 模拟环境不做真实口令校验，任意非空账号密码均可登录
-const demoToken = 'mock-token'
+const sessionUsers = new Map<string, UserProfile>()
+let sessionUser = demoUser
 
-// 记录最近一次登录/注册的账号，使 /users/me 与会话保持一致
-let sessionUser: UserProfile = demoUser
+function requestToken(req: IncomingMessage): string {
+  const authorization = req.headers.authorization ?? ''
+  return authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
+}
 
 const languages: LanguageInfo[] = [
   { code: 'en_us', name: 'English (US)' },
@@ -179,59 +183,36 @@ const parts: Part[] = [
   },
 ]
 
-// 统计数字是示意数据，与条目数量不追求严格对应；按部件 id 单独存放，部件基础信息始终从 parts 读取
-const partStats: Record<number, ProgressStats> = {
-  10: {
-    translatedPercent: 50,
-    incompleteStrings: 32203,
-    incompleteWords: 219570,
-    incompleteChars: 1383199,
-    untranslatedStrings: 28826,
-    failingChecks: 14383,
-    suggestions: 26112,
-    comments: 0,
-  },
-  20: {
-    translatedPercent: 100,
-    incompleteStrings: 0,
-    incompleteWords: 0,
-    incompleteChars: 0,
-    untranslatedStrings: 0,
+function partStats(partId: number, lang: string): ProgressStats {
+  const list = entries[partId] ?? []
+  const untranslated = list.filter((entry) =>
+    !(savedTargets[`${partId}|${lang}|${entry.key}`] ?? (lang === 'zh_cn' ? entry.zhCn : '')),
+  )
+  const incompleteStrings = untranslated.length + list.filter((entry) =>
+    (suggestionList[`${partId}|${lang}|${entry.key}`] ?? []).length > 0,
+  ).length
+  return {
+    translatedPercent: list.length ? Math.round((list.length - untranslated.length) / list.length * 100) : 0,
+    incompleteStrings,
+    incompleteWords: untranslated.reduce((total, entry) => total + entry.source.split(/\s+/).filter(Boolean).length, 0),
+    incompleteChars: untranslated.reduce((total, entry) => total + entry.source.length, 0),
+    untranslatedStrings: untranslated.length,
     failingChecks: 0,
-    suggestions: 0,
+    suggestions: list.reduce((total, entry) => total + (suggestionList[`${partId}|${lang}|${entry.key}`] ?? []).length, 0),
     comments: 0,
-  },
-  30: {
-    translatedPercent: 33,
-    incompleteStrings: 1004,
-    incompleteWords: 4000,
-    incompleteChars: 26028,
-    untranslatedStrings: 1004,
-    failingChecks: 13,
-    suggestions: 946,
-    comments: 0,
-  },
+  }
 }
 
-const emptyStats: ProgressStats = {
-  translatedPercent: 0,
-  incompleteStrings: 0,
-  incompleteWords: 0,
-  incompleteChars: 0,
-  untranslatedStrings: 0,
-  failingChecks: 0,
-  suggestions: 0,
-  comments: 0,
-}
-
-// 仪表盘项目进度为项目下各部件统计的汇总：条数类字段合计，百分比按部件数平均；每次请求实时合成以跟随部件增改
-function followedProgress(): ProjectProgress[] {
+// 仪表盘按全部部件的条目数汇总，避免条目量不同的部件被等权计算
+function followedProgress(language: string): ProjectProgress[] {
   return projects.map((p) => {
-    const statsList = parts.filter((part) => part.projectId === p.id).map((part) => partStats[part.id] ?? emptyStats)
+    const projectParts = parts.filter((part) => part.projectId === p.id)
+    const statsList = projectParts.map((part) => partStats(part.id, language))
     const sum = (pick: (s: ProgressStats) => number) => statsList.reduce((total, s) => total + pick(s), 0)
+    const total = projectParts.reduce((count, part) => count + (entries[part.id] ?? []).length, 0)
     return {
       ...p,
-      translatedPercent: statsList.length ? Math.round(sum((s) => s.translatedPercent) / statsList.length) : 0,
+      translatedPercent: total ? Math.round((total - sum((s) => s.untranslatedStrings)) / total * 100) : 0,
       incompleteStrings: sum((s) => s.incompleteStrings),
       incompleteWords: sum((s) => s.incompleteWords),
       incompleteChars: sum((s) => s.incompleteChars),
@@ -389,7 +370,13 @@ const savedTargets: Record<string, string> = {}
 // 批准状态与建议计数同样按 部件|语言|键 存放
 const savedApproved: Record<string, boolean> = {}
 // 建议按条目留存提交人、正文与时间，供后续浏览与处理界面读取
-const suggestionList: Record<string, { username: string; text: string; createdAt: string }[]> = {}
+const suggestionList: Record<string, { id: number; username: string; text: string; createdAt: string }[]> = {
+  '10|zh_cn|block.create.belt': [
+    { id: 1, username: 'alice', text: '传送带', createdAt: '2026-10-12T08:30:00.000Z' },
+    { id: 2, username: 'bob', text: '皮带', createdAt: '2026-10-12T09:00:00.000Z' },
+  ],
+}
+let nextSuggestionId = 3
 
 // 项目 3 预置审校组并含当前演示用户，用于演示译者经用户组获得批准权限
 const projectGroupData: Record<number, ProjectGroup[]> = {
@@ -412,6 +399,13 @@ const inviteList: InviteCode[] = [
   { code: 'WELCOME-2026', createdAt: '2026-09-01T10:00:00+08:00', usedBy: '' },
   { code: 'BETA-TESTER', createdAt: '2026-09-15T16:00:00+08:00', usedBy: 'alice' },
 ]
+
+const mockMigrationJobs = new Map<string, WeblateMigrationJob & { startedAt: number }>()
+let latestMigrationJob: WeblateMigrationJob & { startedAt: number } | undefined
+
+function stringField(body: Record<string, unknown>, key: string): string {
+  return typeof body[key] === 'string' ? body[key] as string : ''
+}
 
 // support 为空串，演示"更多"菜单对未配置项的隐藏
 let siteLinkConfig: SiteLinks = {
@@ -453,12 +447,14 @@ function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
 
 // 需要登录的接口与真实后端一致地校验令牌
 function hasToken(req: IncomingMessage): boolean {
-  return req.headers.authorization === `Bearer ${demoToken}`
+  const token = requestToken(req)
+  return sessionUsers.has(token)
 }
 
 // 返回 false 表示已响应 401，调用方直接结束
 function requireAuth(req: IncomingMessage, res: ServerResponse): boolean {
   if (hasToken(req)) {
+    sessionUser = sessionUsers.get(requestToken(req)) ?? sessionUser
     return true
   }
   req.resume()
@@ -471,7 +467,7 @@ function requireAdmin(req: IncomingMessage, res: ServerResponse): boolean {
   if (!requireAuth(req, res)) {
     return false
   }
-  if (sessionUser.role !== 'admin') {
+  if (sessionUser.role !== 'admin' && sessionUser.role !== 'owner') {
     req.resume()
     sendJson(res, 403, { message: '需要管理员权限' })
     return false
@@ -522,8 +518,9 @@ async function route(
       sendJson(res, 400, { message: '账号与密码不能为空' })
       return
     }
-    sessionUser = demoUser
-    const result: LoginResult = { token: demoToken, user: demoUser }
+    sessionUser = mockUsers.find((user) => user.username === body.account) ?? { ...demoUser, username: body.account, displayName: body.account }
+    const result: LoginResult = { token: `mock-token-${sessionUser.username}`, user: sessionUser }
+    sessionUsers.set(result.token, sessionUser)
     sendJson(res, 200, result)
     return
   }
@@ -540,7 +537,8 @@ async function route(
       return
     }
     sessionUser = { ...demoUser, username: body.username, displayName: body.username, role: 'user' }
-    const result: LoginResult = { token: demoToken, user: sessionUser }
+    const result: LoginResult = { token: `mock-token-${sessionUser.username}`, user: sessionUser }
+    sessionUsers.set(result.token, sessionUser)
     sendJson(res, 200, result)
     return
   }
@@ -575,6 +573,7 @@ async function route(
       primaryLanguage: body.primaryLanguage,
       secondaryLanguages: body.secondaryLanguages as string[],
     }
+    sessionUsers.set(requestToken(req), sessionUser)
     sendJson(res, 200, sessionUser)
     return
   }
@@ -620,7 +619,7 @@ async function route(
   }
   if (req.method === 'GET' && path === '/api/projects/followed/progress') {
     if (!requireAuth(req, res)) return
-    sendJson(res, 200, followedProgress())
+    sendJson(res, 200, followedProgress(queryParam(req, 'lang')))
     return
   }
   if (req.method === 'GET' && path === '/api/projects') {
@@ -788,7 +787,7 @@ async function route(
     const projectId = Number(projectProgressMatch[1])
     const list: PartProgress[] = parts
       .filter((p) => p.projectId === projectId)
-      .map((p) => ({ ...p, ...(partStats[p.id] ?? emptyStats) }))
+      .map((p) => ({ ...p, ...partStats(p.id, queryParam(req, 'lang')) }))
     sendJson(res, 200, list)
     return
   }
@@ -1094,6 +1093,7 @@ async function route(
       primary: savedTargets[`${partId}|${primaryLang}|${entry.key}`] ?? (primaryLang === 'zh_cn' ? entry.zhCn : ''),
       target: savedTargets[`${partId}|${lang}|${entry.key}`] ?? (lang === 'zh_cn' ? entry.zhCn : ''),
       approved: savedApproved[`${partId}|${lang}|${entry.key}`] ?? false,
+      suggestions: (suggestionList[`${partId}|${lang}|${entry.key}`] ?? []).length,
     }))
     sendJson(res, 200, result)
     return
@@ -1157,6 +1157,12 @@ async function route(
   }
 
   const suggestionMatch = /^\/api\/parts\/(\d+)\/entries\/([^/]+)\/suggestions$/.exec(path)
+  if (req.method === 'GET' && suggestionMatch) {
+    if (!requireAuth(req, res)) return
+    const storeKey = `${Number(suggestionMatch[1])}|${queryParam(req, 'lang')}|${decodeURIComponent(suggestionMatch[2])}`
+    sendJson(res, 200, suggestionList[storeKey] ?? [])
+    return
+  }
   if (req.method === 'POST' && suggestionMatch) {
     if (!requireAuth(req, res)) return
     const partId = Number(suggestionMatch[1])
@@ -1173,8 +1179,39 @@ async function route(
     }
     const storeKey = `${partId}|${lang}|${key}`
     const stored = suggestionList[storeKey] ?? []
-    stored.push({ username: sessionUser.username, text: body.text, createdAt: new Date().toISOString() })
+    stored.push({ id: nextSuggestionId++, username: sessionUser.username, text: body.text, createdAt: new Date().toISOString() })
     suggestionList[storeKey] = stored
+    sendJson(res, 204, undefined)
+    return
+  }
+
+  const suggestionActionMatch = /^\/api\/parts\/(\d+)\/entries\/([^/]+)\/suggestions\/(\d+)(\/accept)?$/.exec(path)
+  if ((req.method === 'POST' && suggestionActionMatch?.[4]) || (req.method === 'DELETE' && suggestionActionMatch)) {
+    if (!requireAuth(req, res)) return
+    const partId = Number(suggestionActionMatch[1])
+    const key = decodeURIComponent(suggestionActionMatch[2])
+    const lang = queryParam(req, 'lang')
+    const ownerPart = parts.find((p) => p.id === partId)
+    const myRole = (members[ownerPart?.projectId ?? 0] ?? []).find((m) => m.username === sessionUser.username)?.role
+    const inApproveGroup = (projectGroupData[ownerPart?.projectId ?? 0] ?? []).some(
+      (g) => g.permissions.includes('approve') && g.members.includes(sessionUser.username),
+    )
+    if (myRole !== 'owner' && myRole !== 'maintainer' && !inApproveGroup) {
+      sendJson(res, 403, { message: '没有处理建议的权限' })
+      return
+    }
+    const storeKey = `${partId}|${lang}|${key}`
+    const suggestionId = Number(suggestionActionMatch[3])
+    const suggestion = (suggestionList[storeKey] ?? []).find((item) => item.id === suggestionId)
+    if (!suggestion) {
+      sendJson(res, 404, { message: '建议不存在或已处理' })
+      return
+    }
+    if (req.method === 'POST') {
+      savedTargets[storeKey] = suggestion.text
+      delete savedApproved[storeKey]
+    }
+    suggestionList[storeKey] = suggestionList[storeKey].filter((item) => item.id !== suggestionId)
     sendJson(res, 204, undefined)
     return
   }
@@ -1261,6 +1298,7 @@ async function route(
     found.role = body.role
     if (name === sessionUser.username) {
       sessionUser = { ...sessionUser, role: body.role }
+      sessionUsers.set(requestToken(req), sessionUser)
     }
     sendJson(res, 204, undefined)
     return
@@ -1358,6 +1396,108 @@ async function route(
       support: body.support,
     }
     sendJson(res, 200, siteLinkConfig)
+    return
+  }
+
+  if (req.method === 'POST' && path === '/api/admin/migrations/weblate/check') {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    const requiredFields = ['dataDirectory', 'host', 'database', 'username', 'password', 'schema']
+    if (requiredFields.some((key) => !stringField(body, key).trim()) ||
+        typeof body.port !== 'number' || !Number.isInteger(body.port) || body.port < 1 || body.port > 65535) {
+      sendJson(res, 400, { message: '请完整填写 Weblate 连接信息' })
+      return
+    }
+    if (!stringField(body, 'dataDirectory').startsWith('/')) {
+      sendJson(res, 422, { message: '数据目录不是服务器绝对路径' })
+      return
+    }
+    if (stringField(body, 'dataDirectory').includes('unreadable')) {
+      sendJson(res, 422, { message: 'TransCraft 服务端无权读取该数据目录' })
+      return
+    }
+    if (body.sslMode === 'invalid') {
+      sendJson(res, 400, { message: '不支持的数据库 SSL 模式' })
+      return
+    }
+    sendJson(res, 200, {
+      weblateVersion: '5.14.2',
+      projectCount: 2,
+      partCount: 3,
+      userCount: 18,
+      projects: [
+        { externalId: '1', name: 'Create', slug: 'create', parts: 1, languages: 19, strings: 1248, conflict: true },
+        { externalId: '2', name: 'Example Additions', slug: 'example-additions', parts: 2, languages: 7, strings: 436, conflict: false },
+      ],
+      checks: [
+        { level: 'info', message: '数据库连接成功，DATA_DIR/vcs 与 DATA_DIR/media 可读取' },
+        { level: 'info', message: '扫描到 3 个部件、26 个语言映射和 1,684 个翻译条目' },
+        { level: 'warning', message: '项目 create 已存在，可按所选冲突策略跳过或合并' },
+        { level: 'warning', message: '语言 eo 未匹配到 Minecraft 语言代码，导入时将记录并跳过 12 个条目' },
+      ],
+    })
+    return
+  }
+
+  if (req.method === 'POST' && path === '/api/admin/migrations/weblate/jobs') {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    if (!Array.isArray(body.projectIds) || body.projectIds.length === 0 ||
+        !Array.isArray(body.contents) || body.contents.length === 0 ||
+        (body.conflictStrategy !== 'skip' && body.conflictStrategy !== 'merge')) {
+      sendJson(res, 400, { message: '请选择项目、导入内容与冲突处理方式' })
+      return
+    }
+    const job: WeblateMigrationJob & { startedAt: number } = {
+      id: `weblate-${Date.now()}`,
+      status: 'running',
+      stage: '读取 Weblate 项目与语言映射',
+      progress: 0,
+      processed: 0,
+      total: body.projectIds.length * 842,
+      imported: 0,
+      skipped: 0,
+      failed: 0,
+      error: '',
+      createdAt: new Date().toISOString(),
+      startedAt: Date.now(),
+    }
+    mockMigrationJobs.set(job.id, job)
+    latestMigrationJob = job
+    sendJson(res, 202, job)
+    return
+  }
+
+  if (req.method === 'GET' && path === '/api/admin/migrations/weblate/jobs/latest') {
+    if (!requireAdmin(req, res)) return
+    sendJson(res, 200, latestMigrationJob ?? null)
+    return
+  }
+
+  const migrationJobMatch = /^\/api\/admin\/migrations\/weblate\/jobs\/([^/]+)$/.exec(path)
+  if (req.method === 'GET' && migrationJobMatch) {
+    if (!requireAdmin(req, res)) return
+    const job = mockMigrationJobs.get(decodeURIComponent(migrationJobMatch[1]))
+    if (!job) {
+      sendJson(res, 404, { message: '迁移任务不存在' })
+      return
+    }
+    const progress = Math.min(100, Math.floor((Date.now() - job.startedAt) / 30))
+    job.progress = progress
+    job.processed = Math.floor(job.total * progress / 100)
+    job.imported = Math.floor(job.processed * 0.96)
+    job.skipped = job.processed - job.imported
+    if (progress < 35) {
+      job.stage = '读取 Weblate 项目与语言映射'
+    } else if (progress < 75) {
+      job.stage = '导入部件与译文'
+    } else if (progress < 100) {
+      job.stage = '导入建议、审核状态与成员映射'
+    } else {
+      job.status = 'completed'
+      job.stage = '迁移完成'
+    }
+    sendJson(res, 200, job)
     return
   }
 

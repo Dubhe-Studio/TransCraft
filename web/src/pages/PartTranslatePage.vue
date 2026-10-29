@@ -4,16 +4,21 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Message, Modal } from '@arco-design/web-vue'
 import {
+  acceptSuggestion,
   approveEntry,
+  entrySuggestions,
   partDetailBySlug,
   partEntries,
   partLanguageProgress,
+  rejectSuggestion,
   saveSuggestion,
   saveTranslation,
 } from '../api/part'
 import { fromLangSegment, toLangSegment } from '../langSegment'
-import type { LanguageProgress as LanguageProgressRow, PartDetail, TranslationEntry } from '../api/types'
+import type { LanguageProgress as LanguageProgressRow, PartDetail, TranslationEntry, TranslationSuggestion } from '../api/types'
 import LanguageProgress from '../components/LanguageProgress.vue'
+import { formatDate } from '../format'
+import { useLocaleStore } from '../i18n'
 import { useAuthStore } from '../stores/auth'
 import { useUiStore } from '../stores/ui'
 
@@ -23,6 +28,7 @@ const route = useRoute()
 const router = useRouter()
 const ui = useUiStore()
 const auth = useAuthStore()
+const localeStore = useLocaleStore()
 
 // 部件以地址中的 项目 slug + 部件 slug 定位，翻译语言由地址中的语言段决定；同一路由组件复用时从地址实时取
 const projectSlug = computed(() => String(route.params.slug))
@@ -43,7 +49,7 @@ const keyword = ref('')
 
 // 未翻译条目靠前，组内保持接口返回顺序
 const sortedEntries = computed(() => {
-  return [...entries.value].sort((a, b) => Number(!a.target) * -1 + Number(!b.target))
+  return [...entries.value].sort((a, b) => Number(!b.target) - Number(!a.target))
 })
 
 const filteredEntries = computed(() => {
@@ -68,6 +74,70 @@ const suggestVisible = ref(false)
 const suggestText = ref('')
 const suggesting = ref(false)
 
+const suggestionsVisible = ref(false)
+const suggestionList = ref<TranslationSuggestion[]>([])
+const suggestionsLoading = ref(false)
+const suggestionActionId = ref(0)
+
+let suggestionsRequest = 0
+
+function closeSuggestions() {
+  suggestionsVisible.value = false
+  suggestionsRequest += 1
+}
+
+async function openSuggestions() {
+  const entry = selected.value
+  if (!entry) return
+  const request = ++suggestionsRequest
+  suggestionsVisible.value = true
+  suggestionsLoading.value = true
+  suggestionList.value = []
+  try {
+    const list = await entrySuggestions(partId.value, language.value, entry.key)
+    if (request !== suggestionsRequest) return
+    suggestionList.value = list
+  } catch (error) {
+    if (request !== suggestionsRequest) return
+    console.error('加载建议失败:', error)
+    Message.error(error instanceof Error ? error.message : t('part_translate.suggestions_load_failed'))
+  } finally {
+    if (request === suggestionsRequest) suggestionsLoading.value = false
+  }
+}
+
+async function resolveSuggestion(suggestion: TranslationSuggestion, accept: boolean) {
+  const entry = selected.value
+  if (!entry) return
+  suggestionActionId.value = suggestion.id
+  const currentPartId = partId.value
+  const currentLanguage = language.value
+  try {
+    if (accept) {
+      await acceptSuggestion(currentPartId, currentLanguage, entry.key, suggestion.id)
+      entry.target = suggestion.text
+      entry.approved = false
+      if (selected.value === entry && currentLanguage === language.value) {
+        draft.value = suggestion.text
+      }
+    } else {
+      await rejectSuggestion(currentPartId, currentLanguage, entry.key, suggestion.id)
+    }
+    entry.suggestions = Math.max(0, entry.suggestions - 1)
+    suggestionList.value = suggestionList.value.filter((item) => item.id !== suggestion.id)
+    const rows = await partLanguageProgress(currentPartId)
+    if (currentPartId === partId.value) {
+      languageRows.value = rows
+    }
+    Message.success(t(accept ? 'part_translate.suggestion_accepted' : 'part_translate.suggestion_rejected'))
+  } catch (error) {
+    console.error('处理建议失败:', error)
+    Message.error(error instanceof Error ? error.message : t('part_translate.suggestion_action_failed'))
+  } finally {
+    suggestionActionId.value = 0
+  }
+}
+
 const primaryLanguage = computed(() => auth.user?.primaryLanguage ?? '')
 
 // 地址中的语言可能不在部件已有语言列表中，补一个仅含代码的选项保证选择器正常显示
@@ -89,6 +159,9 @@ async function load() {
   const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
+  closeSuggestions()
+  suggestionActionId.value = 0
+  suggestVisible.value = false
   try {
     // 条目与语言接口按部件 id 调用，先由地址中的 slug 解析出 id；解析与取数共用一个序号，快速切换部件时不得出现详情与条目错配
     const partInfo = await partDetailBySlug(projectSlug.value, partSlug.value)
@@ -173,6 +246,7 @@ onMounted(() => {
 
 function selectEntry(entry: TranslationEntry) {
   confirmDiscardDraft(() => {
+    closeSuggestions()
     selectedKey.value = entry.key
     draft.value = entry.target
   })
@@ -190,6 +264,7 @@ function nextUntranslated(): TranslationEntry | null {
 }
 
 function moveTo(entry: TranslationEntry) {
+  closeSuggestions()
   selectedKey.value = entry.key
   draft.value = entry.target
 }
@@ -271,6 +346,7 @@ async function submitSuggestion(): Promise<boolean> {
   suggesting.value = true
   try {
     await saveSuggestion(partId.value, language.value, entry.key, suggestText.value.trim())
+    entry.suggestions += 1
     Message.success(t('part_translate.suggestion_submitted'))
     return true
   } catch (error) {
@@ -331,6 +407,9 @@ async function submitSuggestion(): Promise<boolean> {
           <div class="translate__key-row">
             <a-typography-text class="translate__key" code>{{ selected.key }}</a-typography-text>
             <a-tag v-if="selected.approved" color="green" size="small">{{ $t('part_translate.approved') }}</a-tag>
+            <a-button type="text" size="small" class="translate__suggestions-link" @click="openSuggestions">
+              {{ $t('part_translate.suggestions_count', { count: selected.suggestions }) }}
+            </a-button>
           </div>
           <div class="translate__field">
             <div class="translate__field-label">{{ $t('part_translate.field_template', { lang: part.referenceLanguage }) }}</div>
@@ -408,6 +487,44 @@ async function submitSuggestion(): Promise<boolean> {
       </a-typography-text>
       <a-textarea v-model="suggestText" :auto-size="{ minRows: 3 }" :placeholder="$t('part_translate.suggest_placeholder')" />
     </a-modal>
+
+    <a-modal
+      v-model:visible="suggestionsVisible"
+      :title="$t('part_translate.suggestions_title')"
+      :footer="false"
+      :width="640"
+      modal-class="suggestions-modal"
+    >
+      <a-spin :loading="suggestionsLoading" class="translate__suggestions-spin">
+        <a-empty v-if="suggestionList.length === 0" :description="$t('part_translate.suggestions_empty')" />
+        <div v-for="suggestion in suggestionList" :key="suggestion.id" class="translate__suggestion">
+          <div class="translate__suggestion-meta">
+            <strong>{{ suggestion.username }}</strong>
+            <span>{{ formatDate(suggestion.createdAt, localeStore.current.bcp47) }}</span>
+          </div>
+          <div class="translate__suggestion-text">{{ suggestion.text }}</div>
+          <a-space v-if="part?.canApprove" class="translate__suggestion-actions">
+            <a-button
+              type="primary"
+              size="small"
+              :loading="suggestionActionId === suggestion.id"
+              :disabled="suggestionActionId !== 0"
+              @click="resolveSuggestion(suggestion, true)"
+            >
+              {{ $t('part_translate.accept_suggestion') }}
+            </a-button>
+            <a-popconfirm
+              :content="$t('part_translate.reject_suggestion_confirm')"
+              @ok="resolveSuggestion(suggestion, false)"
+            >
+              <a-button status="danger" size="small" :disabled="suggestionActionId !== 0">
+                {{ $t('part_translate.reject_suggestion') }}
+              </a-button>
+            </a-popconfirm>
+          </a-space>
+        </div>
+      </a-spin>
+    </a-modal>
   </div>
 </template>
 
@@ -460,6 +577,40 @@ async function submitSuggestion(): Promise<boolean> {
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+
+  &__suggestions-link {
+    margin-left: auto;
+  }
+
+  &__suggestions-spin {
+    width: 100%;
+  }
+
+  &__suggestion {
+    padding: 12px 0;
+    border-bottom: 1px solid var(--color-border);
+
+    &:last-child {
+      border-bottom: 0;
+    }
+  }
+
+  &__suggestion-meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 8px;
+    color: var(--color-text-3);
+  }
+
+  &__suggestion-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  &__suggestion-actions {
+    margin-top: 12px;
   }
 
   &__field-label {

@@ -150,6 +150,14 @@ export interface TranslationEntry {
   primary: string
   target: string
   approved: boolean
+  suggestions: number
+}
+
+export interface TranslationSuggestion {
+  id: number
+  username: string
+  text: string
+  createdAt: string
 }
 
 // 项目级用户组，permissions 为权限标识列表，'approve' 表示批准译文
