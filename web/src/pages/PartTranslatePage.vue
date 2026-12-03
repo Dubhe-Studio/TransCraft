@@ -44,6 +44,7 @@ const projectSlug = computed(() => String(route.params.slug))
 const partSlug = computed(() => String(route.params.partSlug))
 const language = ref(fromLangSegment(String(route.params.lang)))
 const partId = ref(0)
+let loadedRoutePart = ''
 
 const part = ref<PartDetail | null>(null)
 const entries = ref<TranslationEntry[]>([])
@@ -89,6 +90,7 @@ const selected = computed(() => entries.value.find((e) => e.key === selectedKey.
 const draft = ref('')
 const saving = ref(false)
 const approving = ref(false)
+const discardDialogOpen = ref(false)
 
 // 当前选中条目的建议列表与处理状态
 const suggestions = ref<TranslationSuggestion[]>([])
@@ -143,15 +145,33 @@ function buildOrderedKeys(list: TranslationEntry[]): string[] {
 function applyEntries(list: TranslationEntry[]) {
   entries.value = list
   orderedKeys.value = buildOrderedKeys(list)
-  const first = list.find((e) => !e.target) ?? list[0]
-  selectedKey.value = first?.key ?? ''
-  draft.value = first?.target ?? ''
+  const preferred = filteredEntries.value.find((e) => !e.target)
+    ?? filteredEntries.value[0]
+    ?? list.find((e) => !e.target)
+    ?? list[0]
+  selectedKey.value = preferred?.key ?? ''
+  draft.value = preferred?.target ?? ''
+}
+
+function resetPartState() {
+  partId.value = 0
+  part.value = null
+  entries.value = []
+  orderedKeys.value = []
+  languageRows.value = []
+  selectedKey.value = ''
+  draft.value = ''
+  suggestions.value = []
+  suggestVisible.value = false
+  entriesLoading.value = false
 }
 
 let loadSeq = 0
 
 async function load() {
   const seq = ++loadSeq
+  const routePartKey = `${projectSlug.value}/${partSlug.value}`
+  loadedRoutePart = routePartKey
   loading.value = true
   loadError.value = ''
   try {
@@ -215,6 +235,7 @@ async function loadSuggestions() {
   const entry = selected.value
   if (!partId.value || !entry) {
     suggestions.value = []
+    suggestionsLoading.value = false
     return
   }
   const seq = ++suggestionsSeq
@@ -227,6 +248,7 @@ async function loadSuggestions() {
     if (seq !== suggestionsSeq) return
     console.error('加载建议列表失败:', error)
     suggestions.value = []
+    Message.error(error instanceof Error ? error.message : t('part_translate.load_failed'))
   } finally {
     if (seq === suggestionsSeq) {
       suggestionsLoading.value = false
@@ -242,12 +264,21 @@ watch(
 )
 
 // 切换条目或语言前，当前译文若未保存需经用户确认丢弃
-function confirmDiscardDraft(next: () => void) {
+function confirmDiscardDraft(next: () => void, onCancel?: () => void) {
   if (selected.value && draft.value !== selected.value.target) {
+    if (discardDialogOpen.value) return
+    discardDialogOpen.value = true
     Modal.confirm({
       title: t('part_translate.unsaved_title'),
       content: t('part_translate.unsaved_content'),
-      onOk: next,
+      onOk: () => {
+        discardDialogOpen.value = false
+        next()
+      },
+      onCancel: () => {
+        discardDialogOpen.value = false
+        onCancel?.()
+      },
     })
     return
   }
@@ -255,7 +286,10 @@ function confirmDiscardDraft(next: () => void) {
 }
 
 // 页内选择器切换语言即切换地址，地址变化驱动条目重载
-function changeLanguage(value: string | number | boolean | Record<string, unknown> | (string | number | boolean | Record<string, unknown>)[]) {
+function changeLanguage(
+  value: string | number | boolean | Record<string, unknown> | (string | number | boolean | Record<string, unknown>)[],
+  onCancel?: () => void,
+) {
   const code = String(value)
   if (code === language.value) return
   confirmDiscardDraft(() => {
@@ -263,32 +297,56 @@ function changeLanguage(value: string | number | boolean | Record<string, unknow
       name: 'part-translate',
       params: { slug: projectSlug.value, partSlug: partSlug.value, lang: toLangSegment(code) },
     })
-  })
+  }, onCancel)
 }
 
-watch(() => route.params.lang, (lang) => {
-  if (route.name !== 'part-translate' || !lang) return
-  const code = fromLangSegment(String(lang))
-  if (code === language.value && partId.value) return
-  language.value = code
-  ui.setCurrentLanguage(code)
-  void reloadLanguageEntries()
-})
+// 合并监听路由三段参数，避免同时跨部件与跨语言跳转时发生两路并发 watch 竞态
+watch(
+  () => [route.params.slug, route.params.partSlug, route.params.lang],
+  ([slugParam, partParam, langParam]) => {
+    if (route.name !== 'part-translate' || !slugParam || !partParam || !langParam) return
+    const nextPartKey = `${String(slugParam)}/${String(partParam)}`
+    const nextLang = fromLangSegment(String(langParam))
+    const partChanged = nextPartKey !== loadedRoutePart
+    const langChanged = nextLang !== language.value
 
-watch(() => [route.params.slug, route.params.partSlug], () => {
-  if (route.name !== 'part-translate') return
-  filterMode.value = initialFilter()
-  keyword.value = ''
-  void load()
-})
+    if (!partChanged && !langChanged && partId.value) {
+      return
+    }
+    language.value = nextLang
+    ui.setCurrentLanguage(nextLang)
+    if (partChanged) {
+      filterMode.value = initialFilter()
+      keyword.value = ''
+      resetPartState()
+      void load()
+    } else {
+      void reloadLanguageEntries()
+    }
+  },
+)
 
 watch(() => ui.currentLanguage, (code) => {
   if (route.name !== 'part-translate' || !code || code === language.value) return
-  changeLanguage(code)
+  changeLanguage(code, () => {
+    ui.setCurrentLanguage(language.value)
+  })
 })
 
 function handleKeydown(event: KeyboardEvent) {
-  if (suggestVisible.value || loading.value) return
+  if (
+    event.isComposing
+    || suggestVisible.value
+    || discardDialogOpen.value
+    || loading.value
+    || entriesLoading.value
+    || Boolean(loadError.value)
+    || !selected.value
+    || saving.value
+    || approving.value
+  ) {
+    return
+  }
   const mod = event.ctrlKey || event.metaKey
   if (mod && event.key === 'Enter') {
     event.preventDefault()
@@ -340,6 +398,9 @@ function nextUntranslated(): TranslationEntry | null {
   const list = filteredEntries.value
   if (list.length === 0) return null
   const index = list.findIndex((e) => e.key === selectedKey.value)
+  if (index < 0) {
+    return list.find((e) => !e.target) ?? null
+  }
   for (let offset = 1; offset < list.length; offset += 1) {
     const entry = list[(index + offset) % list.length]
     if (!entry.target) return entry
@@ -370,14 +431,19 @@ function copyToDraft(text: string) {
 // 返回是否保存成功，供"保存并继续"与"批准"决定后续操作
 async function persistDraft(): Promise<boolean> {
   const entry = selected.value
-  if (!entry) return false
+  const currentPartId = partId.value
+  const currentLang = language.value
+  if (!entry || !currentPartId) return false
   const text = draft.value
   saving.value = true
   try {
-    await saveTranslation(partId.value, language.value, entry.key, text)
+    await saveTranslation(currentPartId, currentLang, entry.key, text)
+    if (partId.value !== currentPartId || language.value !== currentLang) {
+      return false
+    }
     entry.target = text
     entry.approved = false
-    languageRows.value = await partLanguageProgress(partId.value)
+    languageRows.value = await partLanguageProgress(currentPartId)
     return true
   } catch (error) {
     console.error('保存译文失败:', error)
@@ -395,15 +461,34 @@ async function saveAndStay() {
 }
 
 async function saveAndNext() {
+  // 在修改 entry.target（可能导致条目从 untranslated 筛选列表移出）前先预计算后续未翻译目标
+  const listBeforeSave = filteredEntries.value
+  const idxBeforeSave = listBeforeSave.findIndex((e) => e.key === selectedKey.value)
+  let nextCandidate: TranslationEntry | null = null
+  if (idxBeforeSave >= 0 && listBeforeSave.length > 1) {
+    for (let offset = 1; offset < listBeforeSave.length; offset += 1) {
+      const candidate = listBeforeSave[(idxBeforeSave + offset) % listBeforeSave.length]
+      if (!candidate.target) {
+        nextCandidate = candidate
+        break
+      }
+    }
+  }
   if (await persistDraft()) {
     Message.success(t('part_translate.saved'))
-    moveToNextUntranslated()
+    if (nextCandidate && filteredEntries.value.some((e) => e.key === nextCandidate?.key)) {
+      moveTo(nextCandidate)
+    } else {
+      moveToNextUntranslated()
+    }
   }
 }
 
 async function approve() {
   const entry = selected.value
-  if (!entry) return
+  const currentPartId = partId.value
+  const currentLang = language.value
+  if (!entry || !currentPartId) return
   if (!draft.value.trim() && !entry.target.trim()) {
     Message.warning(t('part_translate.empty_cannot_approve'))
     return
@@ -418,9 +503,11 @@ async function approve() {
   }
   approving.value = true
   try {
-    await approveEntry(partId.value, language.value, entry.key)
-    entry.approved = true
-    Message.success(t('part_translate.approved'))
+    await approveEntry(currentPartId, currentLang, entry.key)
+    if (partId.value === currentPartId && language.value === currentLang) {
+      entry.approved = true
+      Message.success(t('part_translate.approved'))
+    }
   } catch (error) {
     console.error('批准译文失败:', error)
     Message.error(error instanceof Error ? error.message : t('part_translate.approve_failed'))
@@ -436,7 +523,9 @@ function openSuggest() {
 
 async function submitSuggestion(): Promise<boolean> {
   const entry = selected.value
-  if (!entry) return false
+  const currentPartId = partId.value
+  const currentLang = language.value
+  if (!entry || !currentPartId) return false
   const text = suggestText.value.trim()
   if (!text) {
     Message.error(t('part_translate.suggestion_required'))
@@ -444,9 +533,13 @@ async function submitSuggestion(): Promise<boolean> {
   }
   suggesting.value = true
   try {
-    const created = await saveSuggestion(partId.value, language.value, entry.key, text)
-    suggestions.value = [...suggestions.value, created]
-    entry.suggestionCount += 1
+    const created = await saveSuggestion(currentPartId, currentLang, entry.key, text)
+    if (partId.value === currentPartId && language.value === currentLang) {
+      entry.suggestionCount += 1
+      if (selectedKey.value === entry.key) {
+        suggestions.value = [...suggestions.value, created]
+      }
+    }
     Message.success(t('part_translate.suggestion_submitted'))
     return true
   } catch (error) {
@@ -460,16 +553,23 @@ async function submitSuggestion(): Promise<boolean> {
 
 async function handleAcceptSuggestion(item: TranslationSuggestion) {
   const entry = selected.value
-  if (!entry) return
+  const currentPartId = partId.value
+  const currentLang = language.value
+  if (!entry || !currentPartId) return
   suggestionBusyId.value = item.id
   try {
-    await acceptSuggestion(partId.value, language.value, entry.key, item.id)
+    await acceptSuggestion(currentPartId, currentLang, entry.key, item.id)
+    if (partId.value !== currentPartId || language.value !== currentLang) {
+      return
+    }
     entry.target = item.text
     entry.approved = true
     entry.suggestionCount = Math.max(0, entry.suggestionCount - 1)
-    draft.value = item.text
-    suggestions.value = suggestions.value.filter((s) => s.id !== item.id)
-    languageRows.value = await partLanguageProgress(partId.value)
+    if (selectedKey.value === entry.key) {
+      draft.value = item.text
+      suggestions.value = suggestions.value.filter((s) => s.id !== item.id)
+    }
+    languageRows.value = await partLanguageProgress(currentPartId)
     Message.success(t('part_translate.suggestion_accepted'))
   } catch (error) {
     console.error('采纳建议失败:', error)
@@ -481,12 +581,19 @@ async function handleAcceptSuggestion(item: TranslationSuggestion) {
 
 async function handleRejectSuggestion(item: TranslationSuggestion) {
   const entry = selected.value
-  if (!entry) return
+  const currentPartId = partId.value
+  const currentLang = language.value
+  if (!entry || !currentPartId) return
   suggestionBusyId.value = item.id
   try {
-    await rejectSuggestion(partId.value, language.value, entry.key, item.id)
+    await rejectSuggestion(currentPartId, currentLang, entry.key, item.id)
+    if (partId.value !== currentPartId || language.value !== currentLang) {
+      return
+    }
     entry.suggestionCount = Math.max(0, entry.suggestionCount - 1)
-    suggestions.value = suggestions.value.filter((s) => s.id !== item.id)
+    if (selectedKey.value === entry.key) {
+      suggestions.value = suggestions.value.filter((s) => s.id !== item.id)
+    }
     Message.success(t('part_translate.suggestion_rejected'))
   } catch (error) {
     console.error('驳回建议失败:', error)
@@ -523,7 +630,7 @@ async function handleRejectSuggestion(item: TranslationSuggestion) {
             <a-select
               :model-value="language"
               class="translate__lang-select"
-              @change="changeLanguage"
+              @change="(val) => changeLanguage(val)"
             >
               <a-option v-for="row in languageOptions" :key="row.code" :value="row.code">
                 <div class="translate__lang-option">
@@ -642,6 +749,7 @@ async function handleRejectSuggestion(item: TranslationSuggestion) {
                       type="primary"
                       status="success"
                       :loading="suggestionBusyId === item.id"
+                      :disabled="suggestionBusyId !== null && suggestionBusyId !== item.id"
                       @click="handleAcceptSuggestion(item)"
                     >
                       {{ $t('part_translate.accept_suggestion') }}
@@ -650,6 +758,7 @@ async function handleRejectSuggestion(item: TranslationSuggestion) {
                       size="mini"
                       status="danger"
                       :loading="suggestionBusyId === item.id"
+                      :disabled="suggestionBusyId !== null && suggestionBusyId !== item.id"
                       @click="handleRejectSuggestion(item)"
                     >
                       {{ $t('part_translate.reject_suggestion') }}

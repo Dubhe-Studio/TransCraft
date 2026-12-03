@@ -33,10 +33,18 @@ export function parseFlatTranslationJson(rawText: string): Record<string, string
   }
   const result: Record<string, string> = {}
   for (const [key, value] of Object.entries(parsed)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      continue
+    }
     if (typeof value !== 'string') {
       throw new Error('NON_STRING_VALUE')
     }
-    result[key] = value
+    Object.defineProperty(result, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    })
   }
   return result
 }

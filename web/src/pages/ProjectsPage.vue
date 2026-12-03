@@ -21,9 +21,10 @@ const projects = ref<ProjectSummary[]>([])
 const sort = ref<ProjectSort>('name')
 const keyword = ref('')
 const currentPage = ref(1)
-const followBusyId = ref<number | null>(null)
+const followBusyIds = ref(new Set<number>())
 const loading = ref(true)
 const loadError = ref('')
+let loadSeq = 0
 
 const filteredProjects = computed(() => {
   const q = keyword.value.trim().toLowerCase()
@@ -42,16 +43,22 @@ const pagedProjects = computed(() => {
 })
 
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
   try {
-    projects.value = await siteProjects(sort.value)
+    const list = await siteProjects(sort.value)
+    if (seq !== loadSeq) return
+    projects.value = list
     currentPage.value = 1
   } catch (error) {
+    if (seq !== loadSeq) return
     console.error('加载全部项目失败:', error)
     loadError.value = error instanceof Error ? error.message : t('projects.load_failed')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -68,7 +75,8 @@ function isFollowed(project: ProjectSummary): boolean {
 }
 
 async function toggleFollow(project: ProjectSummary) {
-  followBusyId.value = project.id
+  if (followBusyIds.value.has(project.id)) return
+  followBusyIds.value = new Set(followBusyIds.value).add(project.id)
   const nextState = !isFollowed(project)
   try {
     if (nextState) {
@@ -83,7 +91,9 @@ async function toggleFollow(project: ProjectSummary) {
     console.error('切换关注状态失败:', error)
     Message.error(error instanceof Error ? error.message : t('projects.follow_failed'))
   } finally {
-    followBusyId.value = null
+    const next = new Set(followBusyIds.value)
+    next.delete(project.id)
+    followBusyIds.value = next
   }
 }
 
@@ -143,7 +153,7 @@ function openProject(project: ProjectSummary) {
                 <a-button
                   size="mini"
                   :type="isFollowed(project) ? 'secondary' : 'outline'"
-                  :loading="followBusyId === project.id"
+                  :loading="followBusyIds.has(project.id)"
                   @click.stop="toggleFollow(project)"
                 >
                   {{ isFollowed(project) ? $t('projects.unfollow') : $t('projects.follow') }}

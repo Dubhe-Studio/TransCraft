@@ -23,6 +23,7 @@ async function load() {
   const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
+  profile.value = null
   try {
     const data = await userProfile(username.value)
     if (seq !== loadSeq) return

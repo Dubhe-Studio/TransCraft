@@ -60,11 +60,14 @@ const memberList = ref<ProjectMember[]>([])
 const groupList = ref<ProjectGroup[]>([])
 const languageList = ref<LanguageInfo[]>([])
 const languageRows = ref<LanguageProgressRow[]>([])
+const activeTab = ref('parts')
 const loading = ref(true)
 const loadError = ref('')
 
-// 当前用户在项目内的角色，owner/maintainer 可见管理入口
-const canManage = computed(() => detail.value?.role === 'owner' || detail.value?.role === 'maintainer')
+// 当前用户在项目内的管理权限：站点管理员/所有者或项目所有者/维护者
+const canManage = computed(
+  () => Boolean(detail.value?.canManage ?? (detail.value?.role === 'owner' || detail.value?.role === 'maintainer')),
+)
 
 function roleLabel(role: ProjectRole): string {
   return t(`member.role.${role}`)
@@ -77,6 +80,15 @@ async function load() {
   const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
+  projectId.value = 0
+  detail.value = null
+  partRows.value = []
+  memberList.value = []
+  groupList.value = []
+  languageRows.value = []
+  addVisible.value = false
+  groupVisible.value = false
+  partEditing.value = null
   try {
     const project = await projectDetail(projectSlug.value)
     if (seq !== loadSeq) return
@@ -125,9 +137,12 @@ watch(() => ui.currentLanguage, async () => {
 
 onMounted(load)
 
-// slug 在设置页可被修改，地址变化后按新标识重取
+// slug 变化（切换到另一项目或设置页改名）后重置页签并重取
 watch(() => route.params.slug, () => {
-  if (route.name === 'project-detail') load()
+  if (route.name === 'project-detail') {
+    activeTab.value = 'parts'
+    void load()
+  }
 })
 
 // 添加成员
@@ -295,14 +310,32 @@ function syncSettingsForm(project: ProjectDetail) {
 }
 
 async function saveSettings() {
+  const name = settingsForm.name.trim()
+  const namespace = settingsForm.namespace.trim()
   const slug = settingsForm.slug.trim()
+  if (!name) {
+    Message.error(t('project.name_required'))
+    return
+  }
+  if (!namespace) {
+    Message.error(t('project.namespace_required'))
+    return
+  }
   if (!validSlug(slug)) {
     Message.error(t('slug.invalid'))
     return
   }
   settingsSaving.value = true
   try {
-    detail.value = await updateProject(projectId.value, { ...settingsForm, slug })
+    detail.value = await updateProject(projectId.value, {
+      ...settingsForm,
+      name,
+      namespace,
+      slug,
+      description: settingsForm.description.trim(),
+      fileMask: settingsForm.fileMask.trim(),
+      templatePath: settingsForm.templatePath.trim(),
+    })
     Message.success(t('project_detail.settings_saved'))
     // slug 改变后地址需要跟上新标识，历史记录里不留下旧地址
     if (slug !== projectSlug.value) {
@@ -461,7 +494,7 @@ function openPart(row: ProgressRow) {
           </a-space>
         </div>
 
-        <a-tabs default-active-key="parts">
+        <a-tabs v-model:active-key="activeTab">
           <a-tab-pane key="parts" :title="$t('project_detail.tab_parts')">
             <div class="project-detail__tab-actions">
               <a-select

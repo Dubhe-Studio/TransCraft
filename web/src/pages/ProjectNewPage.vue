@@ -36,14 +36,32 @@ onMounted(async () => {
 })
 
 async function submit() {
+  const name = form.name.trim()
   const slug = form.slug.trim()
+  const namespace = form.namespace.trim()
+  if (!name) {
+    Message.error(t('project.name_required'))
+    return
+  }
+  if (!namespace) {
+    Message.error(t('project.namespace_required'))
+    return
+  }
   if (!validSlug(slug)) {
     Message.error(t('slug.invalid'))
     return
   }
   submitting.value = true
   try {
-    const created = await createProject({ ...form, slug })
+    const created = await createProject({
+      ...form,
+      name,
+      slug,
+      namespace,
+      description: form.description.trim(),
+      fileMask: form.fileMask.trim(),
+      templatePath: form.templatePath.trim(),
+    })
     Message.success(t('project_new.created'))
     router.push({ name: 'project-detail', params: { slug: created.slug } })
   } catch (error) {

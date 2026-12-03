@@ -125,14 +125,15 @@ async function copyInvite(code: string) {
 }
 
 async function changeRole(user: AdminUser, role: UserRole) {
+  const previous = user.role
+  user.role = role
   try {
     await updateUserRole(user.username, role)
-    user.role = role
     Message.success(t('admin.role_changed', { name: user.displayName, role: roleLabel(role) }))
   } catch (error) {
+    user.role = previous
     console.error('调整用户角色失败:', error)
     Message.error(error instanceof Error ? error.message : t('admin.role_change_failed'))
-    await load()
   }
 }
 

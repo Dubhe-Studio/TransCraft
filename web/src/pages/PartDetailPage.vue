@@ -43,6 +43,7 @@ const project = ref<ProjectDetail | null>(null)
 const part = ref<PartDetail | null>(null)
 const languageRows = ref<LanguageProgressRow[]>([])
 const memberList = ref<PartMember[]>([])
+const activeTab = ref('languages')
 const loading = ref(true)
 const loadError = ref('')
 
@@ -60,6 +61,13 @@ async function load() {
   const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
+  project.value = null
+  part.value = null
+  languageRows.value = []
+  memberList.value = []
+  editingPart.value = null
+  addVisible.value = false
+  addLangVisible.value = false
   try {
     // 成员接口按部件 id 调用，从详情解析出 id 后链入同一批请求
     const partPromise = partDetailBySlug(projectSlug.value, partSlug.value)
@@ -87,9 +95,12 @@ async function load() {
 
 onMounted(load)
 
-// slug 在配置弹窗中可被修改，地址变化后按新标识重取
+// slug 在配置弹窗中可被修改，地址变化后重置页签并按新标识重取
 watch(() => [route.params.slug, route.params.partSlug], () => {
-  if (route.name === 'part-detail') load()
+  if (route.name === 'part-detail') {
+    activeTab.value = 'languages'
+    void load()
+  }
 })
 
 function openLanguage(row: LanguageProgressRow) {
@@ -279,7 +290,7 @@ async function confirmRemove(member: PartMember) {
           </a-space>
         </div>
 
-        <a-tabs default-active-key="languages">
+        <a-tabs v-model:active-key="activeTab">
           <a-tab-pane key="languages" :title="$t('part_detail.tab_languages')">
             <div v-if="canManage" class="part-detail__tab-actions">
               <a-button type="primary" :disabled="availableLanguages.length === 0" @click="openAddLanguage">

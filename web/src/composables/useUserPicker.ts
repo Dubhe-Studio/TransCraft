@@ -11,6 +11,7 @@ export function useUserPicker(existingMembers: Ref<{ username: string }[]>) {
   const { t } = useI18n()
   const candidates = ref<UserOption[]>([])
   const searching = ref(false)
+  let searchSeq = 0
 
   const options = computed(() => {
     const existing = new Set(existingMembers.value.map((m) => m.username))
@@ -20,14 +21,20 @@ export function useUserPicker(existingMembers: Ref<{ username: string }[]>) {
   })
 
   async function loadCandidates(keyword = ''): Promise<void> {
+    const seq = ++searchSeq
     searching.value = true
     try {
-      candidates.value = await searchUsers(keyword)
+      const list = await searchUsers(keyword)
+      if (seq !== searchSeq) return
+      candidates.value = list
     } catch (error) {
+      if (seq !== searchSeq) return
       console.error('加载用户候选失败:', error)
       Message.error(error instanceof Error ? error.message : t('member.candidates_load_failed'))
     } finally {
-      searching.value = false
+      if (seq === searchSeq) {
+        searching.value = false
+      }
     }
   }
 

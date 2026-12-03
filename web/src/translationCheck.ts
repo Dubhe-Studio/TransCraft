@@ -4,8 +4,8 @@ export interface TranslationWarning {
   kind: TranslationWarningKind
 }
 
-// 匹配格式化占位符（如 %s、%1$s、%d、%.2f），同时跳过 %% 转义
-const PLACEHOLDER_RE = /%%|%(\d+\$)?[+#0\- ]*(\d+|\*)?(\.(\d+|\*))?[hlL]?[sdifxXoucpeEgGaA]/g
+// 匹配格式化占位符（如 %s、%1$s、%d、%.2f），同时跳过 %% 转义（不含空格标志，避免把 "100% safe" 误判为占位符）
+const PLACEHOLDER_RE = /%%|%(\d+\$)?[+#0\-]*(\d+|\*)?(\.(\d+|\*))?[hlL]?[sdifxXoucpeEgGaA]/g
 // 匹配 Minecraft § 颜色/样式控制码
 const COLOR_CODE_RE = /§[0-9a-fk-orA-FK-OR]/g
 

@@ -48,8 +48,8 @@ watch(
   () => form.projectId,
   async (projectId) => {
     const seq = ++projectSeq
+    selectedProject.value = null
     if (!projectId) {
-      selectedProject.value = null
       return
     }
     try {
@@ -81,13 +81,20 @@ onMounted(async () => {
 
 async function submit() {
   const slug = form.slug.trim()
+  const name = form.name.trim()
+  const namespace = form.namespace.trim()
+  const repoUrl = form.repoUrl.trim()
+  if (!name || !namespace || !repoUrl) {
+    Message.error(t('part.required_fields'))
+    return
+  }
   if (!validSlug(slug)) {
     Message.error(t('slug.invalid'))
     return
   }
-  // 跳转部件页需要项目 slug，所属项目详情未就绪时不允许提交
+  // 跳转部件页需要项目 slug，所属项目详情未就绪或与当前选择不一致时不允许提交
   const project = selectedProject.value
-  if (!project || !form.projectId) {
+  if (!project || !form.projectId || project.id !== form.projectId) {
     Message.error(t('part_new.project_config_not_ready'))
     return
   }
@@ -97,9 +104,9 @@ async function submit() {
       ...form,
       projectId: form.projectId,
       slug,
-      name: form.name.trim(),
-      namespace: form.namespace.trim(),
-      repoUrl: form.repoUrl.trim(),
+      name,
+      namespace,
+      repoUrl,
       branch: form.branch.trim() || 'main',
       forkOwner: form.forkOwner.trim(),
       forkBranch: form.forkBranch.trim(),
@@ -132,7 +139,7 @@ async function submit() {
         required
         :rules="[
           { required: true, message: $t('part_new.project_required') },
-          // projectId 初值为 0，required 对数字 0 视为已填，需另行拦截未选择的情形
+          // projectId 初值为 undefined，需显式校验已选择所属项目
           { validator: (value, fail) => { if (!value) fail($t('part_new.project_required')) } },
         ]"
       >

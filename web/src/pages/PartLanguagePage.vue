@@ -62,6 +62,12 @@ async function load() {
   const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
+  project.value = null
+  part.value = null
+  progress.value = null
+  memberList.value = []
+  addVisible.value = false
+  importVisible.value = false
   try {
     const [projectData, partData, langRows] = await Promise.all([
       projectDetail(projectSlug.value),
@@ -111,6 +117,7 @@ const importVisible = ref(false)
 const importOverwrite = ref(false)
 const importEntries = ref<Record<string, string> | null>(null)
 const importFileName = ref('')
+const importFileInput = ref<HTMLInputElement | null>(null)
 const importing = ref(false)
 const removingLang = ref(false)
 
@@ -133,6 +140,9 @@ function openImportModal() {
   importEntries.value = null
   importFileName.value = ''
   importOverwrite.value = false
+  if (importFileInput.value) {
+    importFileInput.value.value = ''
+  }
   importVisible.value = true
 }
 
@@ -147,6 +157,7 @@ async function onImportFileChange(event: Event) {
   } catch (error) {
     importEntries.value = null
     importFileName.value = ''
+    input.value = ''
     console.error('解析语言文件失败:', error)
     Message.error(t('part_language.import_invalid_json'))
   }
@@ -167,8 +178,6 @@ async function submitImport(): Promise<boolean> {
       importOverwrite.value,
     )
     Message.success(t('part_language.imported', { imported: res.imported, skipped: res.skipped }))
-    await load()
-    return true
   } catch (error) {
     console.error('导入语言文件失败:', error)
     Message.error(error instanceof Error ? error.message : t('part_language.import_failed'))
@@ -176,6 +185,8 @@ async function submitImport(): Promise<boolean> {
   } finally {
     importing.value = false
   }
+  await load()
+  return true
 }
 
 async function confirmRemoveLanguage() {
@@ -362,7 +373,7 @@ async function confirmRemove(member: LanguageMember) {
         <a-modal v-model:visible="importVisible" :title="$t('part_language.import_json')" :ok-loading="importing" :on-before-ok="submitImport">
           <a-form :model="{ overwrite: importOverwrite }" layout="vertical">
             <a-form-item :label="$t('part_language.import_file')" :extra="$t('part_language.import_hint')" required>
-              <input type="file" accept=".json,application/json" @change="onImportFileChange" />
+              <input ref="importFileInput" type="file" accept=".json,application/json" @change="onImportFileChange" />
               <a-typography-text v-if="importFileName" type="secondary">
                 {{ importFileName }}（{{ Object.keys(importEntries ?? {}).length }}）
               </a-typography-text>

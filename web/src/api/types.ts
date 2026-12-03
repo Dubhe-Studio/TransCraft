@@ -58,6 +58,7 @@ export interface ProjectDetail extends ProjectSummary {
   templatePath: string
   referenceLanguage: string
   role: ProjectRole
+  canManage?: boolean
 }
 
 export interface ProjectInput {

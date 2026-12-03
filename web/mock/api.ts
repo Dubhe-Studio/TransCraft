@@ -530,6 +530,7 @@ const inviteList: InviteCode[] = [
   { code: 'BETA-TESTER', createdAt: '2026-09-15T16:00:00+08:00', usedBy: 'alice' },
 ]
 
+let nextInviteSeq = inviteList.length + 1
 let inviteRequired = false
 
 // support 为空串，演示"更多"菜单对未配置项的隐藏
@@ -722,6 +723,7 @@ async function route(
     if (!requireAuth(req, res)) return
     const q = queryParam(req, 'q').trim().toLowerCase()
     const list: UserOption[] = mockUsers
+      .map((u) => (u.username === sessionUser.username ? { ...u, ...sessionUser } : u))
       .filter((u) => !q || u.username.toLowerCase().includes(q) || u.displayName.toLowerCase().includes(q))
       .map((u) => ({
         username: u.username,
@@ -828,7 +830,7 @@ async function route(
       return
     }
     const created: ProjectDetail = {
-      id: Math.max(...projects.map((p) => p.id)) + 1,
+      id: Math.max(0, ...projects.map((p) => p.id)) + 1,
       slug: body.slug,
       name: body.name,
       namespace: body.namespace,
@@ -840,6 +842,7 @@ async function route(
       referenceLanguage: typeof body.referenceLanguage === 'string' && body.referenceLanguage ? body.referenceLanguage : 'en_us',
       // 创建者即为项目所有者
       role: 'owner',
+      canManage: true,
     }
     projects.push(created)
     members[created.id] = [
@@ -866,7 +869,11 @@ async function route(
       sendJson(res, 404, { message: '项目不存在' })
       return
     }
-    sendJson(res, 200, { ...found, followed: followed.some((f) => f.id === found.id) })
+    sendJson(res, 200, {
+      ...found,
+      followed: followed.some((f) => f.id === found.id),
+      canManage: hasProjectManageAccess(found.id),
+    })
     return
   }
   const projectFollowMatch = /^\/api\/projects\/(\d+)\/follow$/.exec(path)
@@ -912,6 +919,10 @@ async function route(
       sendJson(res, 404, { message: '项目不存在' })
       return
     }
+    if (!hasProjectManageAccess(projectId)) {
+      sendJson(res, 403, { message: '没有管理项目权限' })
+      return
+    }
     projects.splice(idx, 1)
     const followIdx = followed.findIndex((f) => f.id === projectId)
     if (followIdx >= 0) {
@@ -932,6 +943,10 @@ async function route(
     const found = projects.find((p) => p.id === Number(projectPutMatch[1]))
     if (!found) {
       sendJson(res, 404, { message: '项目不存在' })
+      return
+    }
+    if (!hasProjectManageAccess(found.id)) {
+      sendJson(res, 403, { message: '没有管理项目权限' })
       return
     }
     const body = await readBody(req)
@@ -964,7 +979,11 @@ async function route(
       summary.namespace = found.namespace
       summary.description = found.description
     }
-    sendJson(res, 200, found)
+    sendJson(res, 200, {
+      ...found,
+      followed: followed.some((f) => f.id === found.id),
+      canManage: hasProjectManageAccess(found.id),
+    })
     return
   }
 
@@ -1023,6 +1042,10 @@ async function route(
   if (req.method === 'POST' && membersMatch) {
     if (!requireAuth(req, res)) return
     const projectId = Number(membersMatch[1])
+    if (!hasProjectManageAccess(projectId)) {
+      sendJson(res, 403, { message: '没有管理项目成员权限' })
+      return
+    }
     const body = await readBody(req)
     if (typeof body.username !== 'string' || !body.username) {
       sendJson(res, 400, { message: '用户名不能为空' })
@@ -1049,6 +1072,10 @@ async function route(
   if (req.method === 'PUT' && projectMemberMatch) {
     if (!requireAuth(req, res)) return
     const projectId = Number(projectMemberMatch[1])
+    if (!hasProjectManageAccess(projectId)) {
+      sendJson(res, 403, { message: '没有管理项目成员权限' })
+      return
+    }
     const name = decodeURIComponent(projectMemberMatch[2])
     const body = await readBody(req)
     if (body.role !== 'owner' && body.role !== 'maintainer' && body.role !== 'translator') {
@@ -1067,6 +1094,10 @@ async function route(
   if (req.method === 'DELETE' && projectMemberMatch) {
     if (!requireAuth(req, res)) return
     const projectId = Number(projectMemberMatch[1])
+    if (!hasProjectManageAccess(projectId)) {
+      sendJson(res, 403, { message: '没有管理项目成员权限' })
+      return
+    }
     const name = decodeURIComponent(projectMemberMatch[2])
     members[projectId] = (members[projectId] ?? []).filter((m) => m.username !== name)
     sendJson(res, 204, undefined)
@@ -1083,6 +1114,10 @@ async function route(
       sendJson(res, 400, { message: '所属项目、部件名称、命名空间与仓库地址不能为空' })
       return
     }
+    if (!hasProjectManageAccess(body.projectId)) {
+      sendJson(res, 403, { message: '没有在该项目下创建部件的权限' })
+      return
+    }
     if (!validSlug(body.slug)) {
       sendJson(res, 400, { message: '地址标识只能包含小写字母、数字、点与连字符' })
       return
@@ -1093,7 +1128,7 @@ async function route(
     }
     const input = body as unknown as PartInput
     const created: Part = {
-      id: Math.max(...parts.map((p) => p.id)) + 1,
+      id: Math.max(0, ...parts.map((p) => p.id)) + 1,
       projectId: input.projectId,
       slug: input.slug,
       name: input.name,
@@ -1151,6 +1186,10 @@ async function route(
     const found = parts.find((p) => p.id === Number(partMatch[1]))
     if (!found) {
       sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(found)) {
+      sendJson(res, 403, { message: '没有管理部件权限' })
       return
     }
     const body = await readBody(req)
@@ -1296,8 +1335,13 @@ async function route(
   if (req.method === 'POST' && partMembersMatch) {
     if (!requireAuth(req, res)) return
     const partId = Number(partMembersMatch[1])
-    if (!parts.some((p) => p.id === partId)) {
+    const ownerPart = parts.find((p) => p.id === partId)
+    if (!ownerPart) {
       sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(ownerPart)) {
+      sendJson(res, 403, { message: '没有管理部件成员权限' })
       return
     }
     const body = await readBody(req)
@@ -1326,6 +1370,15 @@ async function route(
   if (req.method === 'PUT' && partMemberItemMatch) {
     if (!requireAuth(req, res)) return
     const partId = Number(partMemberItemMatch[1])
+    const ownerPart = parts.find((p) => p.id === partId)
+    if (!ownerPart) {
+      sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(ownerPart)) {
+      sendJson(res, 403, { message: '没有管理部件成员权限' })
+      return
+    }
     const name = decodeURIComponent(partMemberItemMatch[2])
     const body = await readBody(req)
     if (body.role !== 'maintainer' && body.role !== 'translator') {
@@ -1344,8 +1397,13 @@ async function route(
   if (req.method === 'DELETE' && partMemberItemMatch) {
     if (!requireAuth(req, res)) return
     const partId = Number(partMemberItemMatch[1])
-    if (!parts.some((p) => p.id === partId)) {
+    const ownerPart = parts.find((p) => p.id === partId)
+    if (!ownerPart) {
       sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(ownerPart)) {
+      sendJson(res, 403, { message: '没有管理部件成员权限' })
       return
     }
     const name = decodeURIComponent(partMemberItemMatch[2])
@@ -1354,7 +1412,7 @@ async function route(
     return
   }
 
-  const langMembersMatch = /^\/api\/parts\/(\d+)\/languages\/([a-z_]+)\/members$/.exec(path)
+  const langMembersMatch = /^\/api\/parts\/(\d+)\/languages\/([a-z0-9_]+)\/members$/.exec(path)
   if (req.method === 'GET' && langMembersMatch) {
     if (!requireAuth(req, res)) return
     if (!parts.some((p) => p.id === Number(langMembersMatch[1]))) {
@@ -1367,8 +1425,13 @@ async function route(
   if (req.method === 'POST' && langMembersMatch) {
     if (!requireAuth(req, res)) return
     const partId = Number(langMembersMatch[1])
-    if (!parts.some((p) => p.id === partId)) {
+    const ownerPart = parts.find((p) => p.id === partId)
+    if (!ownerPart) {
       sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(ownerPart)) {
+      sendJson(res, 403, { message: '没有管理语言成员权限' })
       return
     }
     const body = await readBody(req)
@@ -1394,10 +1457,19 @@ async function route(
     return
   }
 
-  const langMemberItemMatch = /^\/api\/parts\/(\d+)\/languages\/([a-z_]+)\/members\/([^/]+)$/.exec(path)
+  const langMemberItemMatch = /^\/api\/parts\/(\d+)\/languages\/([a-z0-9_]+)\/members\/([^/]+)$/.exec(path)
   if (req.method === 'PUT' && langMemberItemMatch) {
     if (!requireAuth(req, res)) return
     const partId = Number(langMemberItemMatch[1])
+    const ownerPart = parts.find((p) => p.id === partId)
+    if (!ownerPart) {
+      sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(ownerPart)) {
+      sendJson(res, 403, { message: '没有管理语言成员权限' })
+      return
+    }
     const slotKey = `${partId}|${langMemberItemMatch[2]}`
     const name = decodeURIComponent(langMemberItemMatch[3])
     const body = await readBody(req)
@@ -1417,8 +1489,13 @@ async function route(
   if (req.method === 'DELETE' && langMemberItemMatch) {
     if (!requireAuth(req, res)) return
     const partId = Number(langMemberItemMatch[1])
-    if (!parts.some((p) => p.id === partId)) {
+    const ownerPart = parts.find((p) => p.id === partId)
+    if (!ownerPart) {
       sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(ownerPart)) {
+      sendJson(res, 403, { message: '没有管理语言成员权限' })
       return
     }
     const slotKey = `${langMemberItemMatch[1]}|${langMemberItemMatch[2]}`
@@ -1485,14 +1562,19 @@ async function route(
     if (!requireAuth(req, res)) return
     const partId = Number(importEntriesMatch[1])
     const lang = queryParam(req, 'lang')
+    const ownerPart = parts.find((p) => p.id === partId)
     const partEntriesList = entries[partId]
-    if (!partEntriesList) {
+    if (!ownerPart || !partEntriesList) {
       sendJson(res, 404, { message: '部件不存在' })
       return
     }
     const body = await readBody(req)
     const rawEntries = body.entries
     const overwrite = Boolean(body.overwrite)
+    if (overwrite && !hasApproveAccess(ownerPart, lang)) {
+      sendJson(res, 403, { message: '覆盖已有译文需要批准或管理权限' })
+      return
+    }
     if (!rawEntries || typeof rawEntries !== 'object' || Array.isArray(rawEntries)) {
       sendJson(res, 400, { message: '请提供平铺键值 JSON 对象' })
       return
@@ -1513,6 +1595,16 @@ async function route(
       savedTargets[`${partId}|${lang}|${item.key}`] = incoming
       delete savedApproved[`${partId}|${lang}|${item.key}`]
       imported += 1
+    }
+    if (imported > 0) {
+      const ownerProject = projects.find((p) => p.id === ownerPart.projectId)
+      if (ownerProject) {
+        ownerProject.lastContributionAt = new Date().toISOString()
+        const followedItem = followed.find((p) => p.id === ownerProject.id)
+        if (followedItem) {
+          followedItem.lastContributionAt = ownerProject.lastContributionAt
+        }
+      }
     }
     const result: ImportResult = { imported, skipped }
     sendJson(res, 200, result)
@@ -1657,6 +1749,10 @@ async function route(
   if (req.method === 'POST' && projectGroupsMatch) {
     if (!requireAuth(req, res)) return
     const projectId = Number(projectGroupsMatch[1])
+    if (!hasProjectManageAccess(projectId)) {
+      sendJson(res, 403, { message: '没有管理用户组权限' })
+      return
+    }
     const body = await readBody(req)
     if (typeof body.name !== 'string' || !body.name || !Array.isArray(body.permissions) || !Array.isArray(body.members)) {
       sendJson(res, 400, { message: '用户组字段不完整' })
@@ -1674,6 +1770,10 @@ async function route(
   if (req.method === 'PUT' && projectGroupMatch) {
     if (!requireAuth(req, res)) return
     const projectId = Number(projectGroupMatch[1])
+    if (!hasProjectManageAccess(projectId)) {
+      sendJson(res, 403, { message: '没有管理用户组权限' })
+      return
+    }
     const groupId = Number(projectGroupMatch[2])
     const list = projectGroupData[projectId] ?? []
     const found = list.find((g) => g.id === groupId)
@@ -1695,6 +1795,10 @@ async function route(
   if (req.method === 'DELETE' && projectGroupMatch) {
     if (!requireAuth(req, res)) return
     const projectId = Number(projectGroupMatch[1])
+    if (!hasProjectManageAccess(projectId)) {
+      sendJson(res, 403, { message: '没有管理用户组权限' })
+      return
+    }
     const groupId = Number(projectGroupMatch[2])
     const list = projectGroupData[projectId] ?? []
     if (!list.some((g) => g.id === groupId)) {
@@ -1760,7 +1864,7 @@ async function route(
   if (req.method === 'POST' && path === '/api/admin/invites') {
     if (!requireAdmin(req, res)) return
     const created: InviteCode = {
-      code: `INVITE-${String(inviteList.length + 1).padStart(4, '0')}`,
+      code: `INVITE-${String(nextInviteSeq++).padStart(4, '0')}`,
       createdAt: new Date().toISOString(),
       usedBy: '',
     }
