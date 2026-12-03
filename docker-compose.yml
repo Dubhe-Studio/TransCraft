@@ -1,17 +1,4 @@
 services:
-  mysql:
-    image: mysql:8.4
-    container_name: transcraft-mysql
-    environment:
-      MYSQL_ROOT_PASSWORD: transcraft_dev
-      MYSQL_DATABASE: transcraft
-      MYSQL_USER: transcraft
-      MYSQL_PASSWORD: transcraft_dev
-    ports:
-      - "3306:3306"
-    volumes:
-      - mysql-data:/var/lib/mysql
-
   postgres:
     image: postgres:17
     container_name: transcraft-postgres
@@ -23,6 +10,11 @@ services:
       - "5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U transcraft -d transcraft"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
   redis:
     image: redis:7
@@ -31,8 +23,58 @@ services:
       - "6379:6379"
     volumes:
       - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  transcraft:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: transcraft-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      TRANSCRAFT_SERVER_ADDR: "0.0.0.0:8080"
+      TRANSCRAFT_DB_DRIVER: "${TRANSCRAFT_DB_DRIVER:-postgres}"
+      TRANSCRAFT_DB_DSN: "${TRANSCRAFT_DB_DSN:-host=postgres port=5432 user=transcraft password=transcraft_dev dbname=transcraft sslmode=disable}"
+      TRANSCRAFT_REDIS_ADDR: "redis:6379"
+      TRANSCRAFT_ENCRYPTION_KEY: "${TRANSCRAFT_ENCRYPTION_KEY:-transcraft-dev-encryption-key-change-me}"
+      TRANSCRAFT_PUBLIC_URL: "${TRANSCRAFT_PUBLIC_URL:-}"
+      TRANSCRAFT_TRUSTED_PROXY: "${TRANSCRAFT_TRUSTED_PROXY:-false}"
+      TRANSCRAFT_GITHUB_TOKEN: "${TRANSCRAFT_GITHUB_TOKEN:-}"
+    volumes:
+      - transcraft-repos:/app/data/repos
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.4
+    container_name: transcraft-mysql
+    profiles: ["mysql"]
+    environment:
+      MYSQL_ROOT_PASSWORD: transcraft_dev
+      MYSQL_DATABASE: transcraft
+      MYSQL_USER: transcraft
+      MYSQL_PASSWORD: transcraft_dev
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -ptranscraft_dev --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
 volumes:
   mysql-data:
   postgres-data:
   redis-data:
+  transcraft-repos:

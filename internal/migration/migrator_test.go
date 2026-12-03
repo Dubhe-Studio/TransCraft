@@ -164,7 +164,18 @@ func TestWeblateMigratorProbeMigrateAndRetry(t *testing.T) {
 	migrator.Wait()
 
 	afterRetry, err := migrator.Latest(ctx)
-	if err != nil || afterRetry == nil || afterRetry.Status != "completed" || afterRetry.CompletedItems != 2 {
+	if err != nil || afterRetry == nil || afterRetry.Status != "completed" || afterRetry.CompletedItems != 2 || afterRetry.ImportedParts != 2 {
 		t.Fatalf("重试后状态异常: (%+v, %v)", afterRetry, err)
+	}
+	if len(afterRetry.Items) != 2 || afterRetry.Items[1].Status != "done" || afterRetry.Items[1].ImportedStrings != 2 {
+		t.Fatalf("重试后 addons 明细未进入 done 状态或未导入译文: %+v", afterRetry.Items)
+	}
+	addonsPart, pErr := parts.FindBySlugs(ctx, "create", "addons")
+	if pErr != nil {
+		t.Fatalf("查询重试导入的 addons 部件失败: %v", pErr)
+	}
+	zhRows, tErr := trans.ListTranslations(ctx, addonsPart.ID, "zh_cn")
+	if tErr != nil || len(zhRows) != 1 || zhRows[0].TargetText != "齿轮" {
+		t.Fatalf("重试后 addons 中文译文未落库: (%+v, %v)", zhRows, tErr)
 	}
 }

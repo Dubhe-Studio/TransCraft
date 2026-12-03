@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
 
 	"gorm.io/gorm"
 
@@ -44,4 +45,15 @@ func (s *gormMigrationTaskStore) Latest(ctx context.Context) (*model.MigrationTa
 		return nil, err
 	}
 	return &task, nil
+}
+
+func (s *gormMigrationTaskStore) MarkStaleRunningFailed(ctx context.Context) error {
+	now := time.Now().UTC()
+	return s.db.WithContext(ctx).
+		Model(&model.MigrationTask{}).
+		Where("status = ?", "running").
+		Updates(map[string]any{
+			"status":      "failed",
+			"finished_at": &now,
+		}).Error
 }

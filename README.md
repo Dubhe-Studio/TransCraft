@@ -16,10 +16,23 @@ The platform is under active development; see [TODO.md](TODO.md) for the roadmap
 
 ## Deployment
 
-Prerequisites: Docker (or a local MySQL/PostgreSQL and Redis), Go 1.27+, Node.js 24+ with pnpm.
+### Quick Start with Docker Desktop (Recommended)
 
 ```bash
-docker compose up -d                     # start MySQL / PostgreSQL / Redis
+docker compose up -d --build             # starts PostgreSQL 17, Redis 7, and TransCraft on http://127.0.0.1:8080
+```
+
+Important environment variables (configurable in `docker-compose.yml` or shell environment):
+- `TRANSCRAFT_ENCRYPTION_KEY`: Master key used to encrypt stored GitHub `Client Secret` and VCS tokens (change before production use).
+- `TRANSCRAFT_PUBLIC_URL` / `TRANSCRAFT_TRUSTED_PROXY`: External URL and reverse-proxy header trust toggle for GitHub OAuth callbacks.
+- `TRANSCRAFT_GITHUB_TOKEN`: Optional site-wide GitHub bot Personal Access Token for Git push and Pull Request automation.
+
+### Local Source Build
+
+Prerequisites: Docker (or local PostgreSQL/MySQL and Redis), Go 1.27+, Node.js 24+ with pnpm.
+
+```bash
+docker compose up -d postgres redis      # start database and Redis only
 
 cd web && pnpm install && pnpm build     # build the frontend into the backend module
 cd .. && go build -o transcraft-server.exe ./cmd/server
@@ -27,7 +40,7 @@ cd .. && go build -o transcraft-server.exe ./cmd/server
 ./transcraft-server.exe                  # open http://127.0.0.1:8080 in your browser
 ```
 
-The frontend is embedded into the backend binary and served on the same origin, so deployment requires only the executable and `configs/config.yaml` (database and Redis connection settings).
+The frontend is embedded into the backend binary and served on the same origin, so deployment requires only the executable and `configs/config.yaml` (database, Redis, security, SMTP, and Git workspace settings).
 
 ## Community
 

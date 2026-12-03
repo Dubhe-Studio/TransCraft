@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 )
+
+const maxPaginationPages = 500
 
 // WeblateSiteMeta 描述探测到的 Weblate 站点版本、标题与用户数。
 type WeblateSiteMeta struct {
@@ -22,24 +25,24 @@ type WeblateSiteMeta struct {
 
 // WeblateProject 描述 Weblate 接口返回的项目摘要。
 type WeblateProject struct {
-	Slug          string `json:"slug"`
-	Name          string `json:"name"`
-	Web           string `json:"web"`
-	SourceLangRaw any    `json:"source_language"`
+	Slug              string `json:"slug"`
+	Name              string `json:"name"`
+	Web               string `json:"web"`
+	SourceLanguageRaw any    `json:"source_language"`
 }
 
 // WeblateComponent 描述 Weblate 接口返回的部件配置与仓库信息。
 type WeblateComponent struct {
-	Slug             string `json:"slug"`
-	Name             string `json:"name"`
-	Repo             string `json:"repo"`
-	Branch           string `json:"branch"`
-	FileMask         string `json:"filemask"`
-	Template         string `json:"template"`
-	ProjectSlug      string `json:"-"`
-	SourceLangCode   string `json:"-"`
-	Project          any    `json:"project"`
-	SourceLanguage   any    `json:"source_language"`
+	Slug               string `json:"slug"`
+	Name               string `json:"name"`
+	Repo               string `json:"repo"`
+	Branch             string `json:"branch"`
+	FileMask           string `json:"filemask"`
+	Template           string `json:"template"`
+	ProjectSlug        string `json:"-"`
+	SourceLanguageCode string `json:"-"`
+	Project            any    `json:"project"`
+	SourceLanguageRaw  any    `json:"source_language"`
 }
 
 // WeblateTranslation 描述部件下单个语言的翻译清单项。
@@ -50,20 +53,20 @@ type WeblateTranslation struct {
 
 // WeblateUnit 描述单个词条在特定语言下的原文、译文、审校状态及建议。
 type WeblateUnit struct {
-	Context    string
-	Key        string
-	Source     string
-	Target     string
-	Approved   bool
-	Translated bool
+	Context     string
+	Key         string
+	Source      string
+	Target      string
+	Approved    bool
+	Translated  bool
 	Suggestions []WeblateSuggestion
 }
 
 // WeblateSuggestion 描述尚未处理的外部翻译建议。
 type WeblateSuggestion struct {
-	Author   string
-	Value    string
-	Created  string
+	Author  string
+	Value   string
+	Created string
 }
 
 // WeblateUser 描述从 Weblate 拉取的用户资料记录。
@@ -94,11 +97,41 @@ type httpWeblateClient struct {
 	httpClient *http.Client
 }
 
-// NewHTTPWeblateClient 构造连接真实 Weblate API 的分页 HTTP 客户端。
+// NewHTTPWeblateClient 构造连接真实 Weblate API 的分页 HTTP 客户端，禁止跨域重定向防令牌泄露。
 func NewHTTPWeblateClient() WeblateClient {
 	return &httpWeblateClient{
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return errors.New("Weblate 重定向次数过多")
+				}
+				if len(via) > 0 && !sameOriginURL(via[0].URL, req.URL) {
+					return errors.New("拒绝跟踪跨域重定向，防止 API 令牌泄露")
+				}
+				return nil
+			},
+		},
 	}
+}
+
+func normalizedHostPort(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port == "" {
+		return host
+	}
+	return host + ":" + port
+}
+
+func sameOriginURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && normalizedHostPort(a) == normalizedHostPort(b)
 }
 
 // ValidateBaseURL 校验 Weblate 访问根地址仅使用 http 或 https 协议且包含合法主机。
@@ -137,7 +170,7 @@ func resolveSameOriginNext(baseURL, nextRaw string) (string, bool) {
 		return "", false
 	}
 	resolved := base.ResolveReference(nextParsed)
-	if resolved.Scheme != base.Scheme || !strings.EqualFold(resolved.Host, base.Host) {
+	if !sameOriginURL(base, resolved) {
 		return "", false
 	}
 	return resolved.String(), true
@@ -164,7 +197,7 @@ func (c *httpWeblateClient) getJSON(ctx context.Context, baseURL, endpoint, apiT
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, nil, fmt.Errorf("读取 Weblate 响应失败: %w", err)
+		return nil, nil, fmt.Errorf("读取 Weblate 响应失败: %s", scrubToken(err.Error(), apiToken))
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, nil, errors.New("Weblate API 令牌无效或权限不足（需管理员令牌）")
@@ -180,22 +213,28 @@ func (c *httpWeblateClient) FetchSiteMeta(ctx context.Context, baseURL, apiToken
 	if err != nil {
 		return nil, err
 	}
-	raw, headers, err := c.getJSON(ctx, cleanURL, "/api/projects/", apiToken)
+	raw, headers, err := c.getJSON(ctx, cleanURL, "/api/projects/?page_size=1", apiToken)
 	if err != nil {
 		return nil, err
 	}
 	var rootProbe struct {
-		Count int `json:"count"`
+		Results []json.RawMessage `json:"results"`
 	}
-	_ = json.Unmarshal(raw, &rootProbe)
+	if err := json.Unmarshal(raw, &rootProbe); err != nil {
+		return nil, fmt.Errorf("目标地址未返回合法的 Weblate 项目 JSON 接口: %w", err)
+	}
 
 	userCount := 0
 	userRaw, _, uErr := c.getJSON(ctx, cleanURL, "/api/users/?page_size=1", apiToken)
-	if uErr == nil {
+	if uErr != nil {
+		log.Printf("[migration] 查询 Weblate 用户数失败（可能无用户列表权限）: %v", uErr)
+	} else {
 		var uPage struct {
 			Count int `json:"count"`
 		}
-		if json.Unmarshal(userRaw, &uPage) == nil {
+		if jsonErr := json.Unmarshal(userRaw, &uPage); jsonErr != nil {
+			log.Printf("[migration] 解析 Weblate 用户数响应失败: %v", jsonErr)
+		} else {
 			userCount = uPage.Count
 		}
 	}
@@ -204,9 +243,12 @@ func (c *httpWeblateClient) FetchSiteMeta(ctx context.Context, baseURL, apiToken
 	if version == "" {
 		version = "Weblate API"
 	}
-	parsed, _ := url.Parse(cleanURL)
+	parsed, parseErr := url.Parse(cleanURL)
+	if parseErr != nil {
+		return nil, parseErr
+	}
 	siteTitle := "Weblate"
-	if parsed != nil && parsed.Hostname() != "" {
+	if parsed.Hostname() != "" {
 		siteTitle = parsed.Hostname()
 	}
 	return &WeblateSiteMeta{
@@ -241,8 +283,13 @@ func (c *httpWeblateClient) ListProjects(ctx context.Context, baseURL, apiToken 
 		return nil, err
 	}
 	nextURL := cleanURL + "/api/projects/?page_size=100"
+	visited := make(map[string]bool)
 	out := make([]WeblateProject, 0)
-	for nextURL != "" {
+	for pageNum := 0; nextURL != "" && pageNum < maxPaginationPages; pageNum++ {
+		if visited[nextURL] {
+			break
+		}
+		visited[nextURL] = true
 		raw, _, err := c.getJSON(ctx, cleanURL, nextURL, apiToken)
 		if err != nil {
 			return nil, err
@@ -270,8 +317,13 @@ func (c *httpWeblateClient) ListComponents(ctx context.Context, baseURL, apiToke
 		return nil, err
 	}
 	nextURL := cleanURL + "/api/components/?page_size=100"
+	visited := make(map[string]bool)
 	out := make([]WeblateComponent, 0)
-	for nextURL != "" {
+	for pageNum := 0; nextURL != "" && pageNum < maxPaginationPages; pageNum++ {
+		if visited[nextURL] {
+			break
+		}
+		visited[nextURL] = true
 		raw, _, err := c.getJSON(ctx, cleanURL, nextURL, apiToken)
 		if err != nil {
 			return nil, err
@@ -285,7 +337,7 @@ func (c *httpWeblateClient) ListComponents(ctx context.Context, baseURL, apiToke
 		}
 		for _, item := range page.Results {
 			item.ProjectSlug = extractSlugField(item.Project)
-			item.SourceLangCode = extractSlugField(item.SourceLanguage)
+			item.SourceLanguageCode = extractSlugField(item.SourceLanguageRaw)
 			out = append(out, item)
 		}
 		next, ok := resolveSameOriginNext(cleanURL, page.Next)
@@ -303,8 +355,13 @@ func (c *httpWeblateClient) ListTranslations(ctx context.Context, baseURL, apiTo
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/components/%s/%s/translations/?page_size=100", cleanURL, url.PathEscape(projectSlug), url.PathEscape(componentSlug))
+	visited := make(map[string]bool)
 	out := make([]WeblateTranslation, 0)
-	for endpoint != "" {
+	for pageNum := 0; endpoint != "" && pageNum < maxPaginationPages; pageNum++ {
+		if visited[endpoint] {
+			break
+		}
+		visited[endpoint] = true
 		raw, _, err := c.getJSON(ctx, cleanURL, endpoint, apiToken)
 		if err != nil {
 			return nil, err
@@ -358,8 +415,13 @@ func (c *httpWeblateClient) ListUnits(ctx context.Context, baseURL, apiToken, pr
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/translations/%s/%s/%s/units/?page_size=200", cleanURL, url.PathEscape(projectSlug), url.PathEscape(componentSlug), url.PathEscape(langCode))
+	visited := make(map[string]bool)
 	out := make([]WeblateUnit, 0)
-	for endpoint != "" {
+	for pageNum := 0; endpoint != "" && pageNum < maxPaginationPages; pageNum++ {
+		if visited[endpoint] {
+			break
+		}
+		visited[endpoint] = true
 		raw, _, err := c.getJSON(ctx, cleanURL, endpoint, apiToken)
 		if err != nil {
 			return nil, err
@@ -426,8 +488,13 @@ func (c *httpWeblateClient) ListUsers(ctx context.Context, baseURL, apiToken str
 		return nil, err
 	}
 	endpoint := cleanURL + "/api/users/?page_size=100"
+	visited := make(map[string]bool)
 	out := make([]WeblateUser, 0)
-	for endpoint != "" {
+	for pageNum := 0; endpoint != "" && pageNum < maxPaginationPages; pageNum++ {
+		if visited[endpoint] {
+			break
+		}
+		visited[endpoint] = true
 		raw, _, err := c.getJSON(ctx, cleanURL, endpoint, apiToken)
 		if err != nil {
 			return nil, err

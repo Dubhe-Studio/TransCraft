@@ -273,4 +273,6 @@ type MigrationTaskStore interface {
 	FindByID(ctx context.Context, id string) (*model.MigrationTask, error)
 	// Latest 返回最近一次提交的迁移任务；无历史记录时返回 nil, nil。
 	Latest(ctx context.Context) (*model.MigrationTask, error)
+	// MarkStaleRunningFailed 将服务重启前意外中断的 running 状态任务标为 failed，以便重新提交重试。
+	MarkStaleRunningFailed(ctx context.Context) error
 }

@@ -1,0 +1,32 @@
+server:
+  address: "0.0.0.0:8080"
+  public_url: ""
+  trusted_proxy: false
+
+database:
+  driver: "postgres"
+  dsn: "host=postgres port=5432 user=transcraft password=transcraft_dev dbname=transcraft sslmode=disable"
+
+redis:
+  address: "redis:6379"
+  password: ""
+  db: 0
+
+security:
+  # 容器编排中请通过 TRANSCRAFT_ENCRYPTION_KEY 环境变量覆盖此密钥
+  encryption_key: "transcraft-dev-encryption-key-change-me"
+  session_ttl_hours: 168
+
+smtp:
+  host: ""
+  port: 587
+  username: ""
+  password: ""
+  from: ""
+  use_tls: true
+
+git:
+  workspace_dir: "/app/data/repos"
+  author_name: "TransCraft"
+  author_email: "bot@transcraft.local"
+  github_token: ""

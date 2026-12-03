@@ -1,0 +1,9 @@
+.git
+.vscode
+.idea
+/data
+web/node_modules
+web/dist
+internal/webassets/dist/*
+!internal/webassets/dist/.gitkeep
+*.exe

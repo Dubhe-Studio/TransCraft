@@ -60,6 +60,9 @@ func main() {
 	partStore := store.NewPartStore(db)
 	translationStore := store.NewTranslationStore(db)
 	migrationTaskStore := store.NewMigrationTaskStore(db)
+	if err := migrationTaskStore.MarkStaleRunningFailed(ctx); err != nil {
+		log.Printf("清理中断的 Weblate 迁移任务状态失败: %v", err)
+	}
 	accessChecker := access.NewChecker(projectStore, partStore)
 	translationEngine := translation.NewEngine(projectStore, partStore, translationStore, accessChecker)
 	migrator := migration.NewMigrator(

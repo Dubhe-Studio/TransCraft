@@ -223,12 +223,12 @@ func (m *Migrator) Probe(ctx context.Context, baseURL, apiToken string) (*ProbeR
 		rawComps := compsByProj[p.Slug]
 		compPreviews := make([]ComponentPreview, 0, len(rawComps))
 		refLang := "en_us"
-		if code := normalizeLanguageCode(extractSlugField(p.SourceLangRaw)); language.IsValid(code) {
+		if code := normalizeLanguageCode(extractSlugField(p.SourceLanguageRaw)); language.IsValid(code) {
 			refLang = code
 		}
 		for _, c := range rawComps {
 			if refLang == "en_us" {
-				if cRef := normalizeLanguageCode(c.SourceLangCode); language.IsValid(cRef) {
+				if cRef := normalizeLanguageCode(c.SourceLanguageCode); language.IsValid(cRef) {
 					refLang = cRef
 				}
 			}
@@ -424,11 +424,22 @@ func (m *Migrator) Retry(ctx context.Context, actor *model.User, id, apiToken st
 	}
 
 	m.mu.Lock()
-	running := m.activeTasks[id] || record.Status == "running"
-	m.mu.Unlock()
-	if running {
+	if m.activeTasks[id] || record.Status == "running" {
+		m.mu.Unlock()
 		return nil, &auth.InputError{Status: 409, Message: "迁移任务仍在运行中"}
 	}
+	// 立即占位防止探测期间并发发起同一任务的重复重试
+	m.activeTasks[id] = true
+	m.mu.Unlock()
+
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			m.mu.Lock()
+			delete(m.activeTasks, id)
+			m.mu.Unlock()
+		}
+	}()
 
 	var items []ItemResult
 	if err := json.Unmarshal([]byte(record.ItemsJSON), &items); err != nil {
@@ -470,6 +481,7 @@ func (m *Migrator) Retry(ctx context.Context, actor *model.User, id, apiToken st
 		return nil, err
 	}
 
+	handedOff = true
 	m.launchAsync(record.ID, record.SourceURL, token, actor, projLookup, compLookup)
 	return toTaskView(record)
 }
@@ -650,12 +662,25 @@ func (m *Migrator) importUsers(ctx context.Context, baseURL, apiToken string) (i
 			Role:               "user",
 			PrimaryLanguage:    "zh_cn",
 			SecondaryLanguages: model.StringSlice{},
-		}); err != nil && !errors.Is(err, store.ErrConflict) {
+		}); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				continue
+			}
 			return imported, err
 		}
 		imported++
 	}
 	return imported, nil
+}
+
+func truncateUTF8(raw string, maxBytes int) string {
+	if len(raw) <= maxBytes {
+		return raw
+	}
+	for maxBytes > 0 && (raw[maxBytes]&0xC0) == 0x80 {
+		maxBytes--
+	}
+	return raw[:maxBytes]
 }
 
 func (m *Migrator) migrateComponent(
@@ -673,11 +698,48 @@ func (m *Migrator) migrateComponent(
 		refLang = "en_us"
 	}
 
-	proj, findErr := m.projects.FindBySlug(ctx, projSlug)
-	if findErr != nil {
-		if !errors.Is(findErr, store.ErrNotFound) {
-			return 0, 0, false, false, false, findErr
+	// 先检查本地部件冲突；仅在跳过且非半成品时提前返回
+	existingProj, findErr := m.projects.FindBySlug(ctx, projSlug)
+	if findErr != nil && !errors.Is(findErr, store.ErrNotFound) {
+		return 0, 0, false, false, false, findErr
+	}
+	var existingPart *model.Part
+	if existingProj != nil {
+		existingPart, err = m.parts.FindBySlugs(ctx, existingProj.Slug, partSlug)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return 0, 0, false, false, false, err
 		}
+		if existingPart != nil && opts.ConflictPolicy == "skip" {
+			return 0, 0, true, false, false, nil
+		}
+	}
+
+	// 在创建本地项目/部件之前完成全部远程数据拉取，避免网络失败时在本地留下空部件导致重试被 skip 跳过
+	translations, err := m.client.ListTranslations(ctx, baseURL, apiToken, projMeta.Slug, compMeta.Slug)
+	if err != nil {
+		return 0, 0, false, false, false, err
+	}
+	unitsByLang := make(map[string][]WeblateUnit, len(translations))
+	validLangOrder := make([]string, 0, len(translations))
+	seenLang := make(map[string]bool)
+	for _, tr := range translations {
+		langCode := normalizeLanguageCode(tr.LanguageCode)
+		if !language.IsValid(langCode) {
+			continue
+		}
+		units, uErr := m.client.ListUnits(ctx, baseURL, apiToken, projMeta.Slug, compMeta.Slug, tr.LanguageCode)
+		if uErr != nil {
+			return 0, 0, false, false, false, uErr
+		}
+		if !seenLang[langCode] {
+			seenLang[langCode] = true
+			validLangOrder = append(validLangOrder, langCode)
+		}
+		unitsByLang[langCode] = append(unitsByLang[langCode], units...)
+	}
+
+	proj := existingProj
+	if proj == nil {
 		creatorName := "system"
 		var creatorID uint64 = 1
 		if actor != nil {
@@ -700,11 +762,8 @@ func (m *Migrator) migrateComponent(
 		createdProject = true
 	}
 
-	part, partErr := m.parts.FindBySlugs(ctx, proj.Slug, partSlug)
-	if partErr != nil {
-		if !errors.Is(partErr, store.ErrNotFound) {
-			return 0, 0, false, createdProject, false, partErr
-		}
+	part := existingPart
+	if part == nil {
 		branch := strings.TrimSpace(compMeta.Branch)
 		if branch == "" {
 			branch = "main"
@@ -723,8 +782,6 @@ func (m *Migrator) migrateComponent(
 			return 0, 0, false, createdProject, false, cpErr
 		}
 		createdPart = true
-	} else if opts.ConflictPolicy == "skip" {
-		return 0, 0, true, createdProject, false, nil
 	} else {
 		part.Name = compMeta.Name
 		part.RepoURL = compMeta.RepoURL
@@ -738,24 +795,16 @@ func (m *Migrator) migrateComponent(
 		}
 	}
 
-	translations, err := m.client.ListTranslations(ctx, baseURL, apiToken, projMeta.Slug, compMeta.Slug)
-	if err != nil {
-		return 0, 0, false, createdProject, createdPart, err
+	// 从参考语言（缺省回退首个有效语言）初始化源词条并复用已拉取单元数据
+	sourceLang := ""
+	if len(unitsByLang[refLang]) > 0 {
+		sourceLang = refLang
+	} else if len(validLangOrder) > 0 {
+		sourceLang = validLangOrder[0]
 	}
-
-	// 优先拉取参考语言（或首个可用语言）初始化源词条清单
-	sourceInitialized := false
-	for _, tr := range translations {
-		normLang := normalizeLanguageCode(tr.LanguageCode)
-		if normLang != refLang && len(translations) > 1 {
-			continue
-		}
-		units, uErr := m.client.ListUnits(ctx, baseURL, apiToken, projMeta.Slug, compMeta.Slug, tr.LanguageCode)
-		if uErr != nil {
-			return 0, 0, false, createdProject, createdPart, uErr
-		}
-		srcInputs := make([]store.SourceEntryInput, 0, len(units))
-		for _, u := range units {
+	if sourceLang != "" {
+		srcInputs := make([]store.SourceEntryInput, 0, len(unitsByLang[sourceLang]))
+		for _, u := range unitsByLang[sourceLang] {
 			if len(u.Key) > 191 {
 				continue
 			}
@@ -769,39 +818,14 @@ func (m *Migrator) migrateComponent(
 			if sErr := m.trans.SyncSourceEntries(ctx, part.ID, srcInputs); sErr != nil {
 				return 0, 0, false, createdProject, createdPart, sErr
 			}
-			sourceInitialized = true
 		}
-		break
 	}
 
-	for _, tr := range translations {
-		langCode := normalizeLanguageCode(tr.LanguageCode)
-		if !language.IsValid(langCode) {
-			continue
-		}
+	for _, langCode := range validLangOrder {
 		if err := m.parts.AddLanguage(ctx, part.ID, langCode); err != nil {
 			return 0, 0, false, createdProject, createdPart, err
 		}
-		units, uErr := m.client.ListUnits(ctx, baseURL, apiToken, projMeta.Slug, compMeta.Slug, tr.LanguageCode)
-		if uErr != nil {
-			return 0, 0, false, createdProject, createdPart, uErr
-		}
-		if !sourceInitialized && len(units) > 0 {
-			srcInputs := make([]store.SourceEntryInput, 0, len(units))
-			for _, u := range units {
-				if len(u.Key) <= 191 {
-					srcInputs = append(srcInputs, store.SourceEntryInput{Key: u.Key, Text: u.Source})
-				}
-			}
-			if len(srcInputs) > 0 {
-				if sErr := m.trans.SyncSourceEntries(ctx, part.ID, srcInputs); sErr != nil {
-					return 0, 0, false, createdProject, createdPart, sErr
-				}
-				sourceInitialized = true
-			}
-		}
-
-		for _, u := range units {
+		for _, u := range unitsByLang[langCode] {
 			if len(u.Key) > 191 {
 				continue
 			}
@@ -827,20 +851,32 @@ func (m *Migrator) migrateComponent(
 				}
 				importedStrings++
 			}
-			if opts.IncludeSuggestions {
+			if opts.IncludeSuggestions && len(u.Suggestions) > 0 {
+				existingSuggs, lErr := m.trans.ListSuggestions(ctx, part.ID, langCode, u.Key)
+				if lErr != nil {
+					return 0, 0, false, createdProject, createdPart, lErr
+				}
+				existingSet := make(map[string]bool, len(existingSuggs))
+				for _, es := range existingSuggs {
+					existingSet[es.Username+"\x00"+es.Text] = true
+				}
 				for _, sg := range u.Suggestions {
-					var uid uint64
 					authorName := sg.Author
 					if authorName == "" {
 						authorName = "weblate"
 					}
+					authorName = truncateUTF8(authorName, 64)
+					if existingSet[authorName+"\x00"+sg.Value] {
+						continue
+					}
+					existingSet[authorName+"\x00"+sg.Value] = true
 					if err := m.trans.CreateSuggestion(ctx, &model.TranslationSuggestion{
 						PartID:       part.ID,
 						LanguageCode: langCode,
 						EntryKey:     u.Key,
-						UserID:       uid,
+						UserID:       0,
 						Username:     authorName,
-						DisplayName:  authorName,
+						DisplayName:  truncateUTF8(authorName, 128),
 						Text:         sg.Value,
 					}); err != nil {
 						return 0, 0, false, createdProject, createdPart, err
