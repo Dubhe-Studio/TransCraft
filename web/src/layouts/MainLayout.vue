@@ -4,11 +4,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Message } from '@arco-design/web-vue'
 import { ApiError } from '../api/client'
-import { followedProjects } from '../api/project'
-import { supportedLanguages } from '../api/language'
-import { siteLinks } from '../api/site'
-import type { LanguageInfo, ProjectSummary, SiteLinks } from '../api/types'
 import { useAuthStore } from '../stores/auth'
+import { useSiteStore } from '../stores/site'
 import { useUiStore } from '../stores/ui'
 import { useLocaleStore } from '@/i18n'
 
@@ -17,69 +14,39 @@ const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const site = useSiteStore()
 const ui = useUiStore()
 const localeStore = useLocaleStore()
 
-const followed = ref<ProjectSummary[]>([])
-const languages = ref<LanguageInfo[]>([])
-const followedFailed = ref(false)
-const languagesFailed = ref(false)
-// 顶栏"更多"菜单的外链，未配置的项不展示
-const links = ref<SiteLinks>({ contact: '', docs: '', contribute: '', support: '' })
-
-async function loadSiteLinks() {
-  try {
-    links.value = await siteLinks()
-  } catch (error) {
-    console.error('加载站点链接失败:', error)
-  }
-}
+const mobileMenuOpen = ref(false)
 
 function openLink(url: string) {
   window.open(url, '_blank', 'noopener')
-}
-
-async function loadFollowed() {
-  try {
-    followed.value = await followedProjects()
-    followedFailed.value = false
-  } catch (error) {
-    console.error('加载关注的项目失败:', error)
-    followedFailed.value = true
-  }
-}
-
-async function loadLanguages() {
-  try {
-    languages.value = await supportedLanguages()
-    languagesFailed.value = false
-  } catch (error) {
-    console.error('加载语言列表失败:', error)
-    languagesFailed.value = true
-  }
-}
-
-// 语言代码在接口数据缺失时直接展示代码本身
-function languageName(code: string): string {
-  return languages.value.find((lang) => lang.code === code)?.name ?? code
 }
 
 const primaryLanguage = computed(() => auth.user?.primaryLanguage ?? '')
 const secondaryLanguages = computed(() => auth.user?.secondaryLanguages ?? [])
 const otherLanguages = computed(() => {
   const used = new Set([primaryLanguage.value, ...secondaryLanguages.value])
-  return languages.value.filter((lang) => !used.has(lang.code))
+  return site.languages.filter((lang) => !used.has(lang.code))
 })
 const currentLanguageLabel = computed(() =>
-  ui.currentLanguage ? languageName(ui.currentLanguage) : t('menubar.work_language'),
+  ui.currentLanguage ? site.languageName(ui.currentLanguage) : t('menubar.work_language'),
 )
 
 function chooseLanguage(code: string) {
   ui.setCurrentLanguage(code)
 }
 
+function navigateTo(target: Parameters<typeof router.push>[0]) {
+  mobileMenuOpen.value = false
+  void router.push(target)
+}
+
 async function logout() {
+  mobileMenuOpen.value = false
   auth.logout()
+  site.clearSessionData()
   await router.replace({ name: 'login' })
 }
 
@@ -98,7 +65,7 @@ onMounted(async () => {
     Message.error(t('menubar.load_user_info_failed'))
   }
 
-  await Promise.all([loadFollowed(), loadLanguages(), loadSiteLinks()])
+  await Promise.all([site.loadFollowed(), site.loadLanguages(), site.loadLinks()])
 })
 </script>
 
@@ -111,7 +78,7 @@ onMounted(async () => {
           <span class="shell__name">TransCraft</span>
         </router-link>
 
-        <nav class="shell__nav">
+        <nav class="shell__nav shell__desktop-only">
           <router-link
             to="/dashboard"
             class="shell__nav-item"
@@ -123,10 +90,10 @@ onMounted(async () => {
           <a-dropdown trigger="hover">
             <span class="shell__nav-item">{{ $t('common.project') }} <icon-down /></span>
             <template #content>
-              <a-doption v-if="followedFailed" @click="loadFollowed">{{ $t('menubar.load_failed_and_retry') }}</a-doption>
-              <a-doption v-else-if="followed.length === 0" disabled>{{ $t('common.no_followed_projects') }}</a-doption>
+              <a-doption v-if="site.followedFailed" @click="site.loadFollowed">{{ $t('menubar.load_failed_and_retry') }}</a-doption>
+              <a-doption v-else-if="site.followed.length === 0" disabled>{{ $t('common.no_followed_projects') }}</a-doption>
               <a-doption
-                v-for="project in followed"
+                v-for="project in site.followed"
                 :key="project.id"
                 @click="router.push({ name: 'project-detail', params: { slug: project.slug } })"
               >
@@ -142,7 +109,7 @@ onMounted(async () => {
             <template #content>
               <a-dgroup v-if="primaryLanguage" :title="$t('menubar.primary_language')">
                 <a-doption @click="chooseLanguage(primaryLanguage)">
-                  {{ languageName(primaryLanguage) }}
+                  {{ site.languageName(primaryLanguage) }}
                 </a-doption>
               </a-dgroup>
               <a-dgroup v-if="secondaryLanguages.length > 0" :title="$t('menubar.secondary_language')">
@@ -151,7 +118,7 @@ onMounted(async () => {
                   :key="code"
                   @click="chooseLanguage(code)"
                 >
-                  {{ languageName(code) }}
+                  {{ site.languageName(code) }}
                 </a-doption>
               </a-dgroup>
               <a-dgroup v-if="otherLanguages.length > 0" :title="$t('menubar.additional_languages')">
@@ -159,8 +126,8 @@ onMounted(async () => {
                   {{ lang.name }}
                 </a-doption>
               </a-dgroup>
-              <a-doption v-if="languagesFailed" @click="loadLanguages">{{ $t('menubar.load_failed_and_retry') }}</a-doption>
-              <a-doption v-else-if="languages.length === 0 && !primaryLanguage" disabled>
+              <a-doption v-if="site.languagesFailed" @click="site.loadLanguages">{{ $t('menubar.load_failed_and_retry') }}</a-doption>
+              <a-doption v-else-if="site.languages.length === 0 && !primaryLanguage" disabled>
                 {{ $t('menubar.loading_language_list') }}
               </a-doption>
             </template>
@@ -169,10 +136,18 @@ onMounted(async () => {
       </div>
 
       <div class="shell__right">
-        <router-link v-if="auth.canManage" to="/admin" class="shell__nav-item">{{ $t('menubar.management') }}</router-link>
+        <router-link v-if="auth.canManage" to="/admin" class="shell__nav-item shell__desktop-only">
+          {{ $t('menubar.management') }}
+        </router-link>
 
         <a-tooltip :content="ui.theme === 'dark' ? $t('menubar.switch_light_theme') : $t('menubar.switch_dark_theme')">
-          <a-button type="text" shape="circle" :aria-label="$t('menubar.switch_theme')" @click="ui.toggleTheme()">
+          <a-button
+            type="text"
+            shape="circle"
+            class="shell__icon-btn"
+            :aria-label="$t('menubar.switch_theme')"
+            @click="ui.toggleTheme()"
+          >
             <template #icon>
               <icon-sun v-if="ui.theme === 'dark'" />
               <icon-moon v-else />
@@ -180,8 +155,8 @@ onMounted(async () => {
           </a-button>
         </a-tooltip>
 
-        <a-dropdown trigger="hover">
-          <span class="shell__nav-item">
+        <a-dropdown trigger="hover" class="shell__desktop-only">
+          <span class="shell__nav-item shell__desktop-only">
             <icon-language /> {{ localeStore.current.label }} <icon-down />
           </span>
           <template #content>
@@ -196,8 +171,8 @@ onMounted(async () => {
           </template>
         </a-dropdown>
 
-        <a-dropdown trigger="hover">
-          <span class="shell__nav-item"><icon-plus /> {{ $t('menubar.add') }}</span>
+        <a-dropdown trigger="hover" class="shell__desktop-only">
+          <span class="shell__nav-item shell__desktop-only"><icon-plus /> {{ $t('menubar.add') }}</span>
           <template #content>
             <a-doption @click="router.push({ name: 'project-new' })">{{ $t('common.add_project') }}</a-doption>
             <a-doption @click="router.push({ name: 'component-new' })">{{ $t('menubar.add_component') }}</a-doption>
@@ -221,22 +196,115 @@ onMounted(async () => {
           </template>
         </a-dropdown>
 
-        <a-dropdown trigger="hover">
-          <span class="shell__nav-item"><icon-more /> {{ $t('menubar.more') }}</span>
+        <a-dropdown trigger="hover" class="shell__desktop-only">
+          <span class="shell__nav-item shell__desktop-only"><icon-more /> {{ $t('menubar.more') }}</span>
           <template #content>
-            <a-doption v-if="links.contact" @click="openLink(links.contact)">{{ $t('menubar.contact_admin') }}</a-doption>
-            <a-doption v-if="links.docs" @click="openLink(links.docs)">{{ $t('menubar.docs') }}</a-doption>
-            <a-doption v-if="links.contribute" @click="openLink(links.contribute)">{{ $t('menubar.contribute') }}</a-doption>
-            <a-doption v-if="links.support" @click="openLink(links.support)">{{ $t('menubar.support') }}</a-doption>
+            <a-doption v-if="site.links.contact" @click="openLink(site.links.contact)">{{ $t('menubar.contact_admin') }}</a-doption>
+            <a-doption v-if="site.links.docs" @click="openLink(site.links.docs)">{{ $t('menubar.docs') }}</a-doption>
+            <a-doption v-if="site.links.contribute" @click="openLink(site.links.contribute)">{{ $t('menubar.contribute') }}</a-doption>
+            <a-doption v-if="site.links.support" @click="openLink(site.links.support)">{{ $t('menubar.support') }}</a-doption>
             <a-doption @click="router.push({ name: 'about' })">{{ $t('menubar.about') }}</a-doption>
           </template>
         </a-dropdown>
+
+        <a-button
+          type="text"
+          shape="circle"
+          class="shell__mobile-only shell__icon-btn"
+          :aria-label="$t('menubar.menu')"
+          @click="mobileMenuOpen = true"
+        >
+          <template #icon><icon-menu /></template>
+        </a-button>
       </div>
     </a-layout-header>
 
+    <a-drawer v-model:visible="mobileMenuOpen" :title="$t('menubar.menu')" :footer="false" width="280px">
+      <div class="shell__drawer">
+        <a-button type="text" long class="shell__drawer-link" @click="navigateTo({ name: 'dashboard' })">
+          {{ $t('menubar.dashboard') }}
+        </a-button>
+        <a-button type="text" long class="shell__drawer-link" @click="navigateTo({ name: 'projects' })">
+          {{ $t('menubar.all_projects') }}
+        </a-button>
+        <a-button type="text" long class="shell__drawer-link" @click="navigateTo({ name: 'project-new' })">
+          {{ $t('common.add_project') }}
+        </a-button>
+        <a-button type="text" long class="shell__drawer-link" @click="navigateTo({ name: 'component-new' })">
+          {{ $t('menubar.add_component') }}
+        </a-button>
+        <a-button
+          v-if="auth.canManage"
+          type="text"
+          long
+          class="shell__drawer-link"
+          @click="navigateTo({ name: 'admin' })"
+        >
+          {{ $t('menubar.management') }}
+        </a-button>
+        <a-divider class="shell__dropdown-divider" />
+        <div class="shell__drawer-label">{{ $t('menubar.work_language') }}</div>
+        <a-select
+          :model-value="ui.currentLanguage"
+          size="small"
+          @change="(val) => chooseLanguage(String(val))"
+        >
+          <a-option v-for="lang in site.languages" :key="lang.code" :value="lang.code">{{ lang.name }}</a-option>
+        </a-select>
+        <div class="shell__drawer-label">{{ localeStore.current.label }}</div>
+        <a-radio-group
+          :model-value="localeStore.locale"
+          type="button"
+          size="small"
+          @change="(val) => localeStore.setLocale(val as typeof localeStore.locale)"
+        >
+          <a-radio v-for="item in localeStore.locales" :key="item.code" :value="item.code">{{ item.label }}</a-radio>
+        </a-radio-group>
+        <a-divider class="shell__dropdown-divider" />
+        <a-button
+          v-if="site.links.contact"
+          type="text"
+          long
+          class="shell__drawer-link"
+          @click="openLink(site.links.contact)"
+        >
+          {{ $t('menubar.contact_admin') }}
+        </a-button>
+        <a-button
+          v-if="site.links.docs"
+          type="text"
+          long
+          class="shell__drawer-link"
+          @click="openLink(site.links.docs)"
+        >
+          {{ $t('menubar.docs') }}
+        </a-button>
+        <a-button
+          v-if="site.links.contribute"
+          type="text"
+          long
+          class="shell__drawer-link"
+          @click="openLink(site.links.contribute)"
+        >
+          {{ $t('menubar.contribute') }}
+        </a-button>
+        <a-button
+          v-if="site.links.support"
+          type="text"
+          long
+          class="shell__drawer-link"
+          @click="openLink(site.links.support)"
+        >
+          {{ $t('menubar.support') }}
+        </a-button>
+        <a-button type="text" long class="shell__drawer-link" @click="navigateTo({ name: 'about' })">
+          {{ $t('menubar.about') }}
+        </a-button>
+      </div>
+    </a-drawer>
+
     <a-layout-content class="shell__content">
-      <!-- 以完整路径为键强制整页重挂载，避免同组件在不同路由参数间复用时展示旧数据 -->
-      <router-view :key="route.fullPath" />
+      <router-view />
     </a-layout-content>
   </a-layout>
 </template>
@@ -249,6 +317,7 @@ onMounted(async () => {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 12px;
     // 站点顶栏按 50px 设计
     height: 50px;
     padding: 0 24px;
@@ -262,6 +331,7 @@ onMounted(async () => {
     display: flex;
     align-items: center;
     gap: 16px;
+    min-width: 0;
   }
 
   &__brand {
@@ -270,6 +340,8 @@ onMounted(async () => {
     gap: 8px;
     text-decoration: none;
     color: var(--color-text-1);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   &__logo {
@@ -290,6 +362,8 @@ onMounted(async () => {
     text-decoration: none;
     cursor: pointer;
     font-size: 14px;
+    white-space: nowrap;
+    flex-shrink: 0;
 
     &:hover,
     &--active {
@@ -297,8 +371,13 @@ onMounted(async () => {
     }
   }
 
+  &__icon-btn {
+    flex-shrink: 0;
+  }
+
   &__avatar {
     cursor: pointer;
+    flex-shrink: 0;
     background-color: rgb(var(--primary-6));
   }
 
@@ -307,11 +386,54 @@ onMounted(async () => {
     margin: 4px 0;
   }
 
+  &__mobile-only {
+    display: none;
+  }
+
+  &__drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  &__drawer-link {
+    justify-content: flex-start;
+  }
+
+  &__drawer-label {
+    font-size: 12px;
+    color: var(--color-text-3);
+    margin-top: 4px;
+  }
+
   &__content {
     padding: 24px;
     max-width: 1200px;
     width: 100%;
     margin: 0 auto;
+  }
+
+  @media (max-width: 900px) {
+    &__header {
+      padding: 0 12px;
+    }
+
+    &__left,
+    &__right {
+      gap: 8px;
+    }
+
+    &__desktop-only {
+      display: none;
+    }
+
+    &__mobile-only {
+      display: inline-flex;
+    }
+
+    &__content {
+      padding: 16px 12px;
+    }
   }
 }
 </style>

@@ -110,6 +110,8 @@ function close() {
   <a-modal
     v-model:visible="visible"
     :title="$t('part.edit_title')"
+    :width="560"
+    :body-style="{ maxHeight: '70vh', overflowY: 'auto' }"
     :ok-loading="submitting"
     :on-before-ok="submit"
     @cancel="close"
@@ -141,34 +143,36 @@ function close() {
 
       <a-typography-title :heading="6" class="part-edit__group-title">{{ $t('part.files') }}</a-typography-title>
       <a-form-item :label="$t('part.file_mask')">
-        <a-radio-group v-model="fileMaskSync" type="button" size="small">
-          <a-radio :value="true">{{ $t('part.sync_from_project') }}</a-radio>
-          <a-radio :value="false">{{ $t('part.custom') }}</a-radio>
-        </a-radio-group>
-        <a-input
-          v-if="!fileMaskSync"
-          v-model="form.fileMask"
-          class="part-edit__sync-input"
-          allow-clear
-        />
-        <a-typography-text v-else type="secondary" class="part-edit__sync-value">
-          {{ projectFileMask || $t('part.not_configured') }}
-        </a-typography-text>
+        <div class="part-edit__sync-field">
+          <a-radio-group v-model="fileMaskSync" type="button" size="small">
+            <a-radio :value="true">{{ $t('part.sync_from_project') }}</a-radio>
+            <a-radio :value="false">{{ $t('part.custom') }}</a-radio>
+          </a-radio-group>
+          <a-input
+            v-if="!fileMaskSync"
+            v-model="form.fileMask"
+            allow-clear
+          />
+          <a-typography-text v-else type="secondary" class="part-edit__sync-value">
+            {{ projectFileMask || $t('part.not_configured') }}
+          </a-typography-text>
+        </div>
       </a-form-item>
       <a-form-item :label="$t('part.template_path')">
-        <a-radio-group v-model="templatePathSync" type="button" size="small">
-          <a-radio :value="true">{{ $t('part.sync_from_project') }}</a-radio>
-          <a-radio :value="false">{{ $t('part.custom') }}</a-radio>
-        </a-radio-group>
-        <a-input
-          v-if="!templatePathSync"
-          v-model="form.templatePath"
-          class="part-edit__sync-input"
-          allow-clear
-        />
-        <a-typography-text v-else type="secondary" class="part-edit__sync-value">
-          {{ projectTemplatePath || $t('part.not_configured') }}
-        </a-typography-text>
+        <div class="part-edit__sync-field">
+          <a-radio-group v-model="templatePathSync" type="button" size="small">
+            <a-radio :value="true">{{ $t('part.sync_from_project') }}</a-radio>
+            <a-radio :value="false">{{ $t('part.custom') }}</a-radio>
+          </a-radio-group>
+          <a-input
+            v-if="!templatePathSync"
+            v-model="form.templatePath"
+            allow-clear
+          />
+          <a-typography-text v-else type="secondary" class="part-edit__sync-value">
+            {{ projectTemplatePath || $t('part.not_configured') }}
+          </a-typography-text>
+        </div>
       </a-form-item>
     </a-form>
   </a-modal>
@@ -180,13 +184,16 @@ function close() {
     margin: 8px 0 12px;
   }
 
-  &__sync-input {
-    margin-top: 8px;
+  &__sync-field {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    width: 100%;
   }
 
   &__sync-value {
     display: block;
-    margin-top: 8px;
     word-break: break-all;
   }
 }

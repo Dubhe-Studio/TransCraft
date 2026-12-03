@@ -1,35 +1,48 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { userProfile } from '../api/user'
+import { useSiteStore } from '../stores/site'
 import type { UserPublicProfile } from '../api/types'
 
 const { t } = useI18n()
 
 const route = useRoute()
 const router = useRouter()
+const site = useSiteStore()
 
-const username = String(route.params.name)
+const username = computed(() => String(route.params.name))
 
 const profile = ref<UserPublicProfile | null>(null)
 const loading = ref(true)
 const loadError = ref('')
+let loadSeq = 0
 
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
   try {
-    profile.value = await userProfile(username)
+    const data = await userProfile(username.value)
+    if (seq !== loadSeq) return
+    profile.value = data
   } catch (error) {
+    if (seq !== loadSeq) return
     console.error('加载用户主页失败:', error)
     loadError.value = error instanceof Error ? error.message : t('user_home.load_failed')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) {
+      loading.value = false
+    }
   }
 }
 
 onMounted(load)
+
+watch(username, () => {
+  if (route.name === 'user-home') load()
+})
 </script>
 
 <template>
@@ -52,9 +65,9 @@ onMounted(load)
               <a-typography-text type="secondary">@{{ profile.username }}</a-typography-text>
             </a-typography-title>
             <a-typography-text type="secondary">
-              {{ $t('user_home.primary_language', { language: profile.primaryLanguage }) }}
+              {{ $t('user_home.primary_language', { language: site.languageName(profile.primaryLanguage) }) }}
               <template v-if="profile.secondaryLanguages.length > 0">
-                · {{ $t('user_home.secondary_languages', { languages: profile.secondaryLanguages.join($t('common.list_separator')) }) }}
+                · {{ $t('user_home.secondary_languages', { languages: profile.secondaryLanguages.map(site.languageName).join($t('common.list_separator')) }) }}
               </template>
             </a-typography-text>
           </div>

@@ -163,36 +163,38 @@ async function submit() {
 
       <a-typography-title :heading="6" class="component-new__group-title">{{ $t('part.files') }}</a-typography-title>
       <a-form-item field="fileMask" :label="$t('part.file_mask')" :extra="$t('part_new.file_mask_hint')">
-        <a-radio-group v-model="fileMaskSync" type="button" size="small">
-          <a-radio :value="true">{{ $t('part.sync_from_project') }}</a-radio>
-          <a-radio :value="false">{{ $t('part.custom') }}</a-radio>
-        </a-radio-group>
-        <a-input
-          v-if="!fileMaskSync"
-          v-model="form.fileMask"
-          class="component-new__sync-input"
-          placeholder="src/main/resources/assets/*/lang/*.json"
-          allow-clear
-        />
-        <a-typography-text v-else type="secondary" class="component-new__sync-value">
-          {{ syncFileMask || $t('part.not_configured') }}
-        </a-typography-text>
+        <div class="component-new__sync-field">
+          <a-radio-group v-model="fileMaskSync" type="button" size="small">
+            <a-radio :value="true">{{ $t('part.sync_from_project') }}</a-radio>
+            <a-radio :value="false">{{ $t('part.custom') }}</a-radio>
+          </a-radio-group>
+          <a-input
+            v-if="!fileMaskSync"
+            v-model="form.fileMask"
+            placeholder="src/main/resources/assets/*/lang/*.json"
+            allow-clear
+          />
+          <a-typography-text v-else type="secondary" class="component-new__sync-value">
+            {{ syncFileMask || $t('part.not_configured') }}
+          </a-typography-text>
+        </div>
       </a-form-item>
       <a-form-item field="templatePath" :label="$t('part.template_path')" :extra="$t('part_new.template_path_hint')">
-        <a-radio-group v-model="templatePathSync" type="button" size="small">
-          <a-radio :value="true">{{ $t('part.sync_from_project') }}</a-radio>
-          <a-radio :value="false">{{ $t('part.custom') }}</a-radio>
-        </a-radio-group>
-        <a-input
-          v-if="!templatePathSync"
-          v-model="form.templatePath"
-          class="component-new__sync-input"
-          placeholder="src/main/resources/assets/create/lang/en_us.json"
-          allow-clear
-        />
-        <a-typography-text v-else type="secondary" class="component-new__sync-value">
-          {{ syncTemplatePath || $t('part.not_configured') }}
-        </a-typography-text>
+        <div class="component-new__sync-field">
+          <a-radio-group v-model="templatePathSync" type="button" size="small">
+            <a-radio :value="true">{{ $t('part.sync_from_project') }}</a-radio>
+            <a-radio :value="false">{{ $t('part.custom') }}</a-radio>
+          </a-radio-group>
+          <a-input
+            v-if="!templatePathSync"
+            v-model="form.templatePath"
+            placeholder="src/main/resources/assets/create/lang/en_us.json"
+            allow-clear
+          />
+          <a-typography-text v-else type="secondary" class="component-new__sync-value">
+            {{ syncTemplatePath || $t('part.not_configured') }}
+          </a-typography-text>
+        </div>
       </a-form-item>
 
       <a-form-item>
@@ -213,13 +215,16 @@ async function submit() {
     margin: 8px 0 12px;
   }
 
-  &__sync-input {
-    margin-top: 8px;
+  &__sync-field {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    width: 100%;
   }
 
   &__sync-value {
     display: block;
-    margin-top: 8px;
     word-break: break-all;
   }
 }

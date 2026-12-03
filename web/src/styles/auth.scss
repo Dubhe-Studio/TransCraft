@@ -42,6 +42,15 @@
     text-align: center;
     color: var(--color-text-3);
     font-size: 13px;
+
+    a {
+      color: rgb(var(--primary-6));
+      text-decoration: none;
+
+      &:hover {
+        text-decoration: underline;
+      }
+    }
   }
 }
 
