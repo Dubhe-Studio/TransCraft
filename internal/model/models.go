@@ -207,6 +207,44 @@ type LanguageMember struct {
 	Role         string `gorm:"size:32;not null"`
 }
 
+// SourceEntry 存储参考语言模板提取出的源词条及其原始顺序。
+type SourceEntry struct {
+	ID         uint64 `gorm:"primaryKey;autoIncrement"`
+	PartID     uint64 `gorm:"uniqueIndex:idx_source_part_key;not null"`
+	EntryKey   string `gorm:"size:191;uniqueIndex:idx_source_part_key;not null"`
+	SourceText string `gorm:"type:text;not null"`
+	SortOrder  int    `gorm:"not null;default:0"`
+	Active     bool   `gorm:"not null;default:true"`
+	UpdatedAt  time.Time
+}
+
+// Translation 存储某部件在特定目标语言下单个词条的当前译文与审校同步状态。
+type Translation struct {
+	ID             uint64 `gorm:"primaryKey;autoIncrement"`
+	PartID         uint64 `gorm:"uniqueIndex:idx_trans_part_lang_key;not null"`
+	LanguageCode   string `gorm:"size:32;uniqueIndex:idx_trans_part_lang_key;not null"`
+	EntryKey       string `gorm:"size:191;uniqueIndex:idx_trans_part_lang_key;not null"`
+	TargetText     string `gorm:"type:text;not null"`
+	Approved       bool   `gorm:"not null;default:false"`
+	Dirty          bool   `gorm:"index;not null;default:false"`
+	UpdatedBy      string `gorm:"size:64;not null;default:''"`
+	UpdatedByEmail string `gorm:"size:255;not null;default:''"`
+	UpdatedAt      time.Time
+}
+
+// TranslationSuggestion 存储等待审校人员采纳或驳回的译文建议。
+type TranslationSuggestion struct {
+	ID           uint64 `gorm:"primaryKey;autoIncrement"`
+	PartID       uint64 `gorm:"index:idx_sugg_lookup;not null"`
+	LanguageCode string `gorm:"size:32;index:idx_sugg_lookup;not null"`
+	EntryKey     string `gorm:"size:191;index:idx_sugg_lookup;not null"`
+	UserID       uint64 `gorm:"not null"`
+	Username     string `gorm:"size:64;not null"`
+	DisplayName  string `gorm:"size:128;not null"`
+	Text         string `gorm:"type:text;not null"`
+	CreatedAt    time.Time
+}
+
 // AutoMigrate 执行核心基础实体的数据库表结构迁移。
 func AutoMigrate(db *gorm.DB) error {
 	return db.AutoMigrate(
@@ -225,5 +263,8 @@ func AutoMigrate(db *gorm.DB) error {
 		&PartLanguage{},
 		&PartMember{},
 		&LanguageMember{},
+		&SourceEntry{},
+		&Translation{},
+		&TranslationSuggestion{},
 	)
 }

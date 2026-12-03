@@ -14,6 +14,7 @@ import (
 	"transcraft/internal/access"
 	"transcraft/internal/auth"
 	"transcraft/internal/store"
+	"transcraft/internal/translation"
 )
 
 // Deps 聚合处理器运行所需的下游依赖。
@@ -24,6 +25,7 @@ type Deps struct {
 	Admin        store.AdminStore
 	Projects     store.ProjectStore
 	Parts        store.PartStore
+	Trans        *translation.Engine
 	Access       access.Checker
 	Auth         *auth.Authenticator
 	PublicURL    string
@@ -123,6 +125,21 @@ func NewServer(address string, deps *Deps) *server.Hertz {
 			authed.POST("/parts/:id/languages/:code/members", deps.AddLanguageMember)
 			authed.PUT("/parts/:id/languages/:code/members/:username", deps.UpdateLanguageMemberRole)
 			authed.DELETE("/parts/:id/languages/:code/members/:username", deps.RemoveLanguageMember)
+		}
+
+		if deps.Trans != nil && deps.Projects != nil && deps.Parts != nil {
+			authed.GET("/projects/followed/progress", deps.FollowedProgress)
+			authed.GET("/projects/:id/progress", deps.ProjectProgress)
+			authed.GET("/projects/:id/languages", deps.ProjectLanguageProgress)
+
+			authed.GET("/parts/:id/entries", deps.ListPartEntries)
+			authed.POST("/parts/:id/entries/import", deps.ImportPartTranslations)
+			authed.PUT("/parts/:id/entries/:key", deps.SaveTranslation)
+			authed.POST("/parts/:id/entries/:key/approve", deps.ApproveEntry)
+			authed.GET("/parts/:id/entries/:key/suggestions", deps.ListEntrySuggestions)
+			authed.POST("/parts/:id/entries/:key/suggestions", deps.SaveEntrySuggestion)
+			authed.POST("/parts/:id/entries/:key/suggestions/:suggestionId/accept", deps.AcceptEntrySuggestion)
+			authed.DELETE("/parts/:id/entries/:key/suggestions/:suggestionId", deps.RejectEntrySuggestion)
 		}
 	}
 

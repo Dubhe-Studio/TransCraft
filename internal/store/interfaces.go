@@ -161,6 +161,54 @@ type ProjectStore interface {
 	ManagedProjectIDs(ctx context.Context, userID uint64) (map[uint64]bool, error)
 }
 
+// SourceEntryInput 描述写入源词条模板时的单条键与原文顺序。
+type SourceEntryInput struct {
+	Key  string
+	Text string
+}
+
+// TranslationStore 定义源词条、译文、建议与同步脏位标记的持久化契约。
+type TranslationStore interface {
+	// SyncSourceEntries 按模板键序更新或插入源词条，并将本次模板中不再出现的旧词条标为非活跃。
+	SyncSourceEntries(ctx context.Context, partID uint64, entries []SourceEntryInput) error
+	// ListActiveSourceEntries 按 SortOrder 顺序返回部件当前活跃的源词条。
+	ListActiveSourceEntries(ctx context.Context, partID uint64) ([]model.SourceEntry, error)
+	// HasActiveSourceEntry 检查指定词条键是否存在于部件活跃源词条中。
+	HasActiveSourceEntry(ctx context.Context, partID uint64, entryKey string) (bool, error)
+	// ListTranslations 读取部件在指定语言下的全部译文记录。
+	ListTranslations(ctx context.Context, partID uint64, langCode string) ([]model.Translation, error)
+	// ListAllPartTranslations 读取部件在全部语言下的译文记录，用于进度聚合。
+	ListAllPartTranslations(ctx context.Context, partID uint64) ([]model.Translation, error)
+	// ListDirtyTranslations 读取部件尚待提交推送至 Git 仓库的变更译文。
+	ListDirtyTranslations(ctx context.Context, partID uint64) ([]model.Translation, error)
+	// CountDirtyTranslations 统计部件尚未推送至 Git 的译文条数。
+	CountDirtyTranslations(ctx context.Context, partID uint64) (int64, error)
+	// ClearDirty 清除指定译文记录的未推送标记。
+	ClearDirty(ctx context.Context, partID uint64, ids []uint64) error
+	// UpsertTranslation 插入或覆盖单条译文内容，并更新脏位与审校状态。
+	UpsertTranslation(ctx context.Context, item *model.Translation) error
+	// UpsertSyncedTranslation 仅在不存在本地未推送脏改动的条目时写入仓库同步译文。
+	UpsertSyncedTranslation(ctx context.Context, item *model.Translation) error
+	// ApproveTranslation 将非空译文标记为已批准。
+	ApproveTranslation(ctx context.Context, partID uint64, langCode, entryKey string) error
+	// ImportTranslations 批量导入平铺译文映射，按 overwrite 策略跳过已有内容或覆盖重审，返回导入与跳过条数。
+	ImportTranslations(ctx context.Context, partID uint64, langCode string, entries map[string]string, overwrite bool, actorName, actorEmail string) (imported, skipped int, err error)
+	// ListSuggestions 读取指定词条的译文建议列表。
+	ListSuggestions(ctx context.Context, partID uint64, langCode, entryKey string) ([]model.TranslationSuggestion, error)
+	// CountSuggestionsByPartLang 按词条键统计部件指定语言下的未处理建议数。
+	CountSuggestionsByPartLang(ctx context.Context, partID uint64, langCode string) (map[string]int, error)
+	// CountAllSuggestionsByPart 按语言代码统计部件全部待处理建议总数。
+	CountAllSuggestionsByPart(ctx context.Context, partID uint64) (map[string]int, error)
+	// CreateSuggestion 保存一条译文建议。
+	CreateSuggestion(ctx context.Context, item *model.TranslationSuggestion) error
+	// FindSuggestion 读取单条建议记录用于权限校对与存在性确认。
+	FindSuggestion(ctx context.Context, partID uint64, langCode, entryKey string, suggestionID uint64) (*model.TranslationSuggestion, error)
+	// AcceptSuggestion 在单事务内采纳建议写入译文、标为已批准与脏位并移除该建议。
+	AcceptSuggestion(ctx context.Context, partID uint64, langCode, entryKey string, suggestionID uint64, actorName, actorEmail string) error
+	// DeleteSuggestion 驳回并删除指定建议记录。
+	DeleteSuggestion(ctx context.Context, partID uint64, langCode, entryKey string, suggestionID uint64) error
+}
+
 // PartStore 定义翻译部件、语言清单以及部件/语言级成员的持久化契约。
 type PartStore interface {
 	// Create 创建部件并将所属项目参考语言自动写入部件语言列表。

@@ -664,6 +664,15 @@ func (d *Deps) respondPartLanguages(ctx context.Context, c *app.RequestContext, 
 		handleDomainError(c, "检查部件是否存在", err)
 		return
 	}
+	if d.Trans != nil {
+		rows, err := d.Trans.PartLanguageProgress(ctx, partID)
+		if err != nil {
+			handleDomainError(c, "查询部件语言进度", err)
+			return
+		}
+		c.JSON(consts.StatusOK, rows)
+		return
+	}
 	codes, err := d.Parts.ListLanguages(ctx, partID)
 	if err != nil {
 		handleDomainError(c, "查询部件语言列表", err)

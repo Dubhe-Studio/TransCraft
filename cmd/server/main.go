@@ -16,6 +16,7 @@ import (
 	"transcraft/internal/model"
 	"transcraft/internal/secret"
 	"transcraft/internal/store"
+	"transcraft/internal/translation"
 )
 
 func main() {
@@ -55,7 +56,9 @@ func main() {
 	adminStore := store.NewAdminStore(db)
 	projectStore := store.NewProjectStore(db)
 	partStore := store.NewPartStore(db)
+	translationStore := store.NewTranslationStore(db)
 	accessChecker := access.NewChecker(projectStore, partStore)
+	translationEngine := translation.NewEngine(projectStore, partStore, translationStore, accessChecker)
 	sessionStore := auth.NewRedisSessionStore(redisClient)
 	codeSender := auth.NewCodeSender(cfg.SMTP)
 	githubClient := auth.NewGitHubClient("", "")
@@ -69,6 +72,7 @@ func main() {
 		Admin:        adminStore,
 		Projects:     projectStore,
 		Parts:        partStore,
+		Trans:        translationEngine,
 		Access:       accessChecker,
 		Auth:         authenticator,
 		PublicURL:    cfg.Server.PublicURL,
