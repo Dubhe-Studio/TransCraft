@@ -9,6 +9,7 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
+	"github.com/cloudwego/hertz/pkg/common/utils"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 
 	"transcraft/internal/webassets"
@@ -26,11 +27,16 @@ func registerWeb(srv *server.Hertz) {
 	srv.NoRoute(serveSPA(sub))
 }
 
-// serveSPA 优先返回命中的静态文件，未命中时回退到 index.html。
+// serveSPA 优先返回命中的静态文件，未命中时回退到 index.html；/api 路径未命中时返回 404 JSON。
 func serveSPA(fsys fs.FS) app.HandlerFunc {
 	return func(_ context.Context, c *app.RequestContext) {
+		rawPath := string(c.Path())
+		if strings.HasPrefix(rawPath, "/api/") || rawPath == "/api" {
+			c.JSON(consts.StatusNotFound, utils.H{"message": "接口不存在"})
+			return
+		}
 		// 清洗路径并去掉前导斜杠，保证只能访问 FS 根内的文件
-		name := strings.TrimPrefix(path.Clean("/"+string(c.Path())), "/")
+		name := strings.TrimPrefix(path.Clean("/"+rawPath), "/")
 		if name == "" {
 			name = "index.html"
 		}

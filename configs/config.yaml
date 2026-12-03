@@ -1,5 +1,9 @@
 server:
   address: "127.0.0.1:8080"
+  # 对外访问根地址（用于生成 OAuth 回调地址），留空则按请求头推导
+  public_url: ""
+  # 仅当部署在可信反向代理之后时设为 true，才采信 X-Forwarded-* 请求头
+  trusted_proxy: false
 
 database:
   # 可选 mysql 或 postgres
@@ -12,3 +16,23 @@ redis:
   address: "127.0.0.1:6379"
   password: ""
   db: 0
+
+security:
+  # 生产环境请替换为高熵随机字符串，用于加密存储 GitHub Client Secret 等敏感配置
+  encryption_key: "transcraft-dev-encryption-key-change-me"
+  session_ttl_hours: 168
+
+smtp:
+  # 留空时注册验证码将仅打印到服务端日志，方便本地联调
+  host: ""
+  port: 587
+  username: ""
+  password: ""
+  from: ""
+  use_tls: true
+
+git:
+  workspace_dir: "./data/repos"
+  author_name: "TransCraft"
+  author_email: "bot@transcraft.local"
+  github_token: ""

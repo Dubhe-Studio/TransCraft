@@ -26,7 +26,7 @@ func OpenDB(cfg config.Database) (*gorm.DB, error) {
 		return nil, fmt.Errorf("不支持的数据库驱动: %q", cfg.Driver)
 	}
 
-	db, err := gorm.Open(dialector, &gorm.Config{})
+	db, err := gorm.Open(dialector, &gorm.Config{TranslateError: true})
 	if err != nil {
 		return nil, fmt.Errorf("连接数据库失败: %w", err)
 	}
@@ -34,6 +34,9 @@ func OpenDB(cfg config.Database) (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("获取底层连接池失败: %w", err)
 	}
+	sqlDB.SetMaxOpenConns(25)
+	sqlDB.SetMaxIdleConns(10)
+	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {
 		return nil, fmt.Errorf("数据库连通性检查失败: %w", err)
 	}

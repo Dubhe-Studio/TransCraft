@@ -10,16 +10,28 @@ import (
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
+
+	"transcraft/internal/auth"
+	"transcraft/internal/store"
 )
 
 // Deps 聚合处理器运行所需的下游依赖。
 type Deps struct {
-	DB    *gorm.DB
-	Redis *redis.Client
+	DB           *gorm.DB
+	Redis        *redis.Client
+	Users        store.UserStore
+	Admin        store.AdminStore
+	Auth         *auth.Authenticator
+	PublicURL    string
+	TrustedProxy bool
+	ServerAddr   string
 }
 
 // NewServer 构建注册全部路由的 Hertz 服务实例。
 func NewServer(address string, deps *Deps) *server.Hertz {
+	if deps == nil {
+		deps = &Deps{}
+	}
 	srv := server.Default(server.WithHostPorts(address))
 
 	srv.GET("/ping", func(_ context.Context, c *app.RequestContext) {
@@ -28,6 +40,49 @@ func NewServer(address string, deps *Deps) *server.Hertz {
 
 	api := srv.Group("/api")
 	api.GET("/health", deps.Health)
+	api.GET("/languages", deps.Languages)
+	api.GET("/site/links", deps.GetSiteLinks)
+
+	if deps.Auth != nil {
+		api.GET("/auth/register-config", deps.RegisterConfig)
+		api.POST("/auth/email-code", deps.SendEmailCode)
+		api.POST("/auth/register", deps.Register)
+		api.POST("/auth/login", deps.Login)
+		api.GET("/auth/github/config", deps.GitHubPublicConfig)
+		api.POST("/auth/github/device/start", deps.GitHubDeviceStart)
+		api.POST("/auth/github/device/poll", deps.GitHubDevicePoll)
+		api.POST("/auth/github/oauth/authorize", deps.GitHubOAuthAuthorize)
+		api.POST("/auth/github/oauth/callback", deps.GitHubOAuthCallback)
+
+		authed := api.Group("", deps.requireAuth)
+		authed.POST("/auth/logout", deps.Logout)
+
+		if deps.Users != nil {
+			authed.GET("/users/me", deps.GetMe)
+			authed.PUT("/users/me", deps.UpdateMe)
+			authed.POST("/users/me/password", deps.ChangePassword)
+			authed.GET("/users", deps.SearchUsers)
+			authed.GET("/users/:username", deps.PublicProfile)
+		}
+
+		if deps.Admin != nil && deps.Users != nil {
+			adminGroup := authed.Group("/admin", deps.requireAdmin)
+			adminGroup.GET("/users", deps.AdminUsers)
+			adminGroup.PUT("/users/:username/role", deps.UpdateUserRole)
+			adminGroup.GET("/register-config", deps.AdminGetRegisterConfig)
+			adminGroup.PUT("/register-config", deps.AdminUpdateRegisterConfig)
+			adminGroup.GET("/invites", deps.ListInvites)
+			adminGroup.POST("/invites", deps.CreateInvite)
+			adminGroup.DELETE("/invites/:code", deps.DeleteInvite)
+			adminGroup.GET("/groups", deps.ListSiteGroups)
+			adminGroup.POST("/groups", deps.CreateSiteGroup)
+			adminGroup.PUT("/groups/:id", deps.UpdateSiteGroup)
+			adminGroup.DELETE("/groups/:id", deps.DeleteSiteGroup)
+			adminGroup.PUT("/site-links", deps.UpdateSiteLinks)
+			adminGroup.GET("/github-auth", deps.AdminGetGitHubAuth)
+			adminGroup.PUT("/github-auth", deps.AdminUpdateGitHubAuth)
+		}
+	}
 
 	registerWeb(srv)
 

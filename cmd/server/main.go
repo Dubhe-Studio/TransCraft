@@ -8,9 +8,13 @@ import (
 	"syscall"
 	"time"
 
+	"transcraft/internal/auth"
 	"transcraft/internal/config"
 	"transcraft/internal/data"
 	"transcraft/internal/httpapi"
+	"transcraft/internal/model"
+	"transcraft/internal/secret"
+	"transcraft/internal/store"
 )
 
 func main() {
@@ -29,12 +33,41 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化数据库失败: %v", err)
 	}
+	if err := model.AutoMigrate(db); err != nil {
+		log.Fatalf("自动迁移数据库表结构失败: %v", err)
+	}
+
 	redisClient, err := data.OpenRedis(ctx, cfg.Redis)
 	if err != nil {
 		log.Fatalf("初始化 Redis 失败: %v", err)
 	}
 
-	srv := httpapi.NewServer(cfg.Server.Address, &httpapi.Deps{DB: db, Redis: redisClient})
+	cipher, err := secret.NewAESGCMCipher(cfg.Security.EncryptionKey)
+	if err != nil {
+		log.Fatalf("初始化加密器失败: %v", err)
+	}
+	if cfg.Security.EncryptionKey == "transcraft-dev-encryption-key-change-me" {
+		log.Println("警告: 当前仍在使用示例加密密钥 security.encryption_key，生产部署前请务必修改")
+	}
+
+	userStore := store.NewUserStore(db)
+	adminStore := store.NewAdminStore(db)
+	sessionStore := auth.NewRedisSessionStore(redisClient)
+	codeSender := auth.NewCodeSender(cfg.SMTP)
+	githubClient := auth.NewGitHubClient("", "")
+	sessionTTL := time.Duration(cfg.Security.SessionTTLHours) * time.Hour
+	authenticator := auth.NewAuthenticator(userStore, adminStore, sessionStore, codeSender, cipher, githubClient, sessionTTL)
+
+	srv := httpapi.NewServer(cfg.Server.Address, &httpapi.Deps{
+		DB:           db,
+		Redis:        redisClient,
+		Users:        userStore,
+		Admin:        adminStore,
+		Auth:         authenticator,
+		PublicURL:    cfg.Server.PublicURL,
+		TrustedProxy: cfg.Server.TrustedProxy,
+		ServerAddr:   cfg.Server.Address,
+	})
 	go srv.Spin()
 
 	log.Printf("服务已启动，监听 %s", cfg.Server.Address)
@@ -47,6 +80,11 @@ func main() {
 	}
 	if err := redisClient.Close(); err != nil {
 		log.Printf("关闭 Redis 客户端异常: %v", err)
+	}
+	if sqlDB, dbErr := db.DB(); dbErr != nil {
+		log.Printf("获取底层数据库连接异常: %v", dbErr)
+	} else if err := sqlDB.Close(); err != nil {
+		log.Printf("关闭数据库连接异常: %v", err)
 	}
 	log.Println("服务已停止")
 }

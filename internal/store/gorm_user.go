@@ -1,0 +1,271 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
+	"transcraft/internal/model"
+)
+
+type gormUserStore struct {
+	db *gorm.DB
+}
+
+// NewUserStore 构造基于 GORM 的用户仓储实现。
+func NewUserStore(db *gorm.DB) UserStore {
+	return &gormUserStore{db: db}
+}
+
+func isDuplicateError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique") || strings.Contains(msg, "duplicate")
+}
+
+func translateError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrNotFound
+	}
+	if isDuplicateError(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (s *gormUserStore) Count(ctx context.Context) (int64, error) {
+	var count int64
+	if err := s.db.WithContext(ctx).Model(&model.User{}).Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (s *gormUserStore) Create(ctx context.Context, user *model.User) error {
+	return s.CreateWithInvite(ctx, user, "", false)
+}
+
+func (s *gormUserStore) CreateWithIdentity(ctx context.Context, user *model.User, identity *model.UserIdentity) error {
+	if user.SecondaryLanguages == nil {
+		user.SecondaryLanguages = model.StringSlice{}
+	}
+	if user.PrimaryLanguage == "" {
+		user.PrimaryLanguage = "zh_cn"
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var total int64
+		if err := tx.Model(&model.User{}).Count(&total).Error; err != nil {
+			return err
+		}
+		if total == 0 {
+			user.Role = "owner"
+		} else if user.Role == "" {
+			user.Role = "user"
+		}
+		if err := tx.Create(user).Error; err != nil {
+			return translateError(err)
+		}
+		identity.UserID = user.ID
+		if err := tx.Create(identity).Error; err != nil {
+			return translateError(err)
+		}
+		return nil
+	})
+}
+
+func (s *gormUserStore) CreateWithInvite(ctx context.Context, user *model.User, inviteCode string, requireInvite bool) error {
+	if user.SecondaryLanguages == nil {
+		user.SecondaryLanguages = model.StringSlice{}
+	}
+	if user.PrimaryLanguage == "" {
+		user.PrimaryLanguage = "zh_cn"
+	}
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var total int64
+		if err := tx.Model(&model.User{}).Count(&total).Error; err != nil {
+			return err
+		}
+		if total == 0 {
+			user.Role = "owner"
+		} else if user.Role == "" {
+			user.Role = "user"
+		}
+
+		// 首个注册用户不受邀请码开关限制，保证全新部署可完成初始化
+		if requireInvite && total > 0 {
+			code := strings.TrimSpace(inviteCode)
+			if code == "" {
+				return ErrInvalidInvite
+			}
+			now := time.Now().UTC()
+			res := tx.Model(&model.InviteCode{}).
+				Where("code = ? AND used_by = ''", code).
+				Updates(map[string]any{
+					"used_by": user.Username,
+					"used_at": &now,
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return ErrInvalidInvite
+			}
+		}
+
+		if err := tx.Create(user).Error; err != nil {
+			return translateError(err)
+		}
+		return nil
+	})
+	return err
+}
+
+func (s *gormUserStore) FindByID(ctx context.Context, id uint64) (*model.User, error) {
+	var user model.User
+	if err := s.db.WithContext(ctx).First(&user, id).Error; err != nil {
+		return nil, translateError(err)
+	}
+	return &user, nil
+}
+
+func (s *gormUserStore) FindByUsername(ctx context.Context, username string) (*model.User, error) {
+	var user model.User
+	if err := s.db.WithContext(ctx).Where("username = ?", username).First(&user).Error; err != nil {
+		return nil, translateError(err)
+	}
+	return &user, nil
+}
+
+func (s *gormUserStore) FindByEmail(ctx context.Context, email string) (*model.User, error) {
+	var user model.User
+	if err := s.db.WithContext(ctx).Where("email = ?", email).First(&user).Error; err != nil {
+		return nil, translateError(err)
+	}
+	return &user, nil
+}
+
+func (s *gormUserStore) FindByAccount(ctx context.Context, account string) (*model.User, error) {
+	var user model.User
+	err := s.db.WithContext(ctx).
+		Where("username = ? OR email = ?", account, strings.ToLower(account)).
+		First(&user).Error
+	if err != nil {
+		return nil, translateError(err)
+	}
+	return &user, nil
+}
+
+func (s *gormUserStore) FindByIdentity(ctx context.Context, provider, externalID string) (*model.User, error) {
+	var identity model.UserIdentity
+	err := s.db.WithContext(ctx).
+		Where("provider = ? AND external_id = ?", provider, externalID).
+		First(&identity).Error
+	if err != nil {
+		return nil, translateError(err)
+	}
+	return s.FindByID(ctx, identity.UserID)
+}
+
+func (s *gormUserStore) LinkIdentity(ctx context.Context, identity *model.UserIdentity) error {
+	if err := s.db.WithContext(ctx).Create(identity).Error; err != nil {
+		return translateError(err)
+	}
+	return nil
+}
+
+func (s *gormUserStore) UpdateProfile(ctx context.Context, userID uint64, patch ProfilePatch) (*model.User, error) {
+	var user model.User
+	if err := s.db.WithContext(ctx).First(&user, userID).Error; err != nil {
+		return nil, translateError(err)
+	}
+	secondary := patch.SecondaryLanguages
+	if secondary == nil {
+		secondary = []string{}
+	}
+	user.DisplayName = patch.DisplayName
+	user.AvatarURL = patch.AvatarURL
+	user.PrimaryLanguage = patch.PrimaryLanguage
+	user.SecondaryLanguages = model.StringSlice(secondary)
+	if err := s.db.WithContext(ctx).Save(&user).Error; err != nil {
+		return nil, translateError(err)
+	}
+	return &user, nil
+}
+
+func (s *gormUserStore) UpdatePasswordHash(ctx context.Context, userID uint64, passwordHash string) error {
+	res := s.db.WithContext(ctx).Model(&model.User{}).Where("id = ?", userID).Update("password_hash", passwordHash)
+	if res.Error != nil {
+		return translateError(res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *gormUserStore) UpdateRole(ctx context.Context, username, role string) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var user model.User
+		if err := tx.Where("username = ?", username).First(&user).Error; err != nil {
+			return translateError(err)
+		}
+		if user.Role == "owner" && role != "owner" {
+			// MySQL 与 PostgreSQL 下对 owner 行加行锁，防止并发降级导致失去最后一名所有者
+			q := tx.Model(&model.User{}).Where("role = ?", "owner")
+			if tx.Dialector.Name() != "sqlite" {
+				q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			var owners []model.User
+			if err := q.Select("id").Find(&owners).Error; err != nil {
+				return err
+			}
+			if len(owners) <= 1 {
+				return ErrLastOwner
+			}
+		}
+		if err := tx.Model(&model.User{}).Where("id = ?", user.ID).Update("role", role).Error; err != nil {
+			return translateError(err)
+		}
+		return nil
+	})
+}
+
+func escapeLikePattern(raw string) string {
+	replacer := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+	return replacer.Replace(raw)
+}
+
+func (s *gormUserStore) ListAll(ctx context.Context) ([]model.User, error) {
+	users := make([]model.User, 0)
+	if err := s.db.WithContext(ctx).Order("id ASC").Find(&users).Error; err != nil {
+		return nil, err
+	}
+	return users, nil
+}
+
+func (s *gormUserStore) Search(ctx context.Context, keyword string) ([]model.User, error) {
+	users := make([]model.User, 0)
+	q := s.db.WithContext(ctx)
+	trimmed := strings.TrimSpace(keyword)
+	if trimmed != "" {
+		like := fmt.Sprintf("%%%s%%", escapeLikePattern(strings.ToLower(trimmed)))
+		q = q.Where("LOWER(username) LIKE ? ESCAPE '!' OR LOWER(display_name) LIKE ? ESCAPE '!'", like, like)
+	}
+	if err := q.Order("id ASC").Find(&users).Error; err != nil {
+		return nil, err
+	}
+	return users, nil
+}
