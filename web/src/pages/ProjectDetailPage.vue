@@ -5,13 +5,18 @@ import { useI18n } from 'vue-i18n'
 import { Message } from '@arco-design/web-vue'
 import {
   addMember,
+  deleteProject,
+  followProject,
   projectDetail,
   projectLanguageProgress,
   projectMembers,
   projectProgress,
   removeMember,
+  unfollowProject,
   updateProject,
 } from '../api/project'
+import { toLangSegment } from '../langSegment'
+import { useSiteStore } from '../stores/site'
 import { supportedLanguages } from '../api/language'
 import {
   createProjectGroup,
@@ -41,6 +46,7 @@ const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const ui = useUiStore()
+const site = useSiteStore()
 
 // 项目以地址中的 slug 定位，内部接口再按解析出的 id 调用；slug 可被设置页修改，始终从地址实时取
 const projectSlug = computed(() => String(route.params.slug))
@@ -300,6 +306,79 @@ function onPartModalClosed() {
   partEditing.value = null
 }
 
+const followBusy = ref(false)
+const deletingProject = ref(false)
+
+const isFollowed = computed(() => {
+  if (!detail.value) return false
+  if (typeof detail.value.followed === 'boolean') return detail.value.followed
+  return site.followed.some((p) => p.id === detail.value?.id)
+})
+
+async function toggleFollow() {
+  if (!detail.value) return
+  followBusy.value = true
+  const nextState = !isFollowed.value
+  try {
+    if (nextState) {
+      await followProject(detail.value.id)
+    } else {
+      await unfollowProject(detail.value.id)
+    }
+    detail.value.followed = nextState
+    await site.loadFollowed()
+    Message.success(nextState ? t('projects.followed_success') : t('projects.unfollowed_success'))
+  } catch (error) {
+    console.error('切换关注状态失败:', error)
+    Message.error(error instanceof Error ? error.message : t('projects.follow_failed'))
+  } finally {
+    followBusy.value = false
+  }
+}
+
+async function confirmDeleteProject() {
+  if (!detail.value) return
+  deletingProject.value = true
+  try {
+    await deleteProject(detail.value.id)
+    await site.loadFollowed()
+    Message.success(t('project_detail.project_deleted'))
+    await router.replace({ name: 'projects' })
+  } catch (error) {
+    console.error('删除项目失败:', error)
+    Message.error(error instanceof Error ? error.message : t('project_detail.delete_failed'))
+  } finally {
+    deletingProject.value = false
+  }
+}
+
+function translatePart(row: ProgressRow, filter?: 'untranslated') {
+  const part = partRows.value.find((p) => p.id === row.id)
+  if (!part) return
+  const lang = ui.currentLanguage || detail.value?.referenceLanguage || 'zh_cn'
+  void router.push({
+    name: 'part-translate',
+    params: { slug: projectSlug.value, partSlug: part.slug, lang: toLangSegment(lang) },
+    query: filter ? { filter } : undefined,
+  })
+}
+
+function openLanguageRow(row: LanguageProgressRow) {
+  if (partRows.value.length === 1) {
+    void router.push({
+      name: 'part-translate',
+      params: {
+        slug: projectSlug.value,
+        partSlug: partRows.value[0].slug,
+        lang: toLangSegment(row.code),
+      },
+    })
+    return
+  }
+  ui.setCurrentLanguage(row.code)
+  Message.info(t('project_detail.switched_to_language', { name: row.name }))
+}
+
 // 表格插槽只暴露 ProgressRow，部件的地址标识从 partRows 里按 id 取回
 function openPart(row: ProgressRow) {
   const part = partRows.value.find((p) => p.id === row.id)
@@ -330,6 +409,14 @@ function openPart(row: ProgressRow) {
             <a-typography-text type="secondary">{{ detail.description }}</a-typography-text>
           </div>
           <a-space>
+            <a-button
+              size="small"
+              :type="isFollowed ? 'secondary' : 'outline'"
+              :loading="followBusy"
+              @click="toggleFollow"
+            >
+              {{ isFollowed ? $t('projects.unfollow') : $t('projects.follow') }}
+            </a-button>
             <a-tag color="arcoblue">{{ roleLabel(detail.role) }}</a-tag>
           </a-space>
         </div>
@@ -360,10 +447,19 @@ function openPart(row: ProgressRow) {
               <ProgressTable
                 :rows="partRows"
                 :name-label="$t('project_detail.part_label')"
+                clickable-metrics
                 @row-click="openPart"
+                @metric-click="translatePart"
               >
                 <template #name="{ row }">
-                  {{ row.name }}
+                  <span class="project-detail__part-name">{{ row.name }}</span>
+                  <a-button
+                    type="text"
+                    size="mini"
+                    @click.stop="translatePart(row)"
+                  >
+                    {{ $t('project_detail.translate') }}
+                  </a-button>
                   <a-button
                     v-if="canManage"
                     type="text"
@@ -378,7 +474,7 @@ function openPart(row: ProgressRow) {
               <a-typography-title :heading="6" class="project-detail__group-title">
                 {{ $t('project_detail.language_progress_title') }}
               </a-typography-title>
-              <LanguageProgress :rows="languageRows" />
+              <LanguageProgress :rows="languageRows" link @row-click="openLanguageRow" />
             </template>
           </a-tab-pane>
 
@@ -478,9 +574,23 @@ function openPart(row: ProgressRow) {
               <a-form-item field="templatePath" :label="$t('project.template_path')">
                 <a-input v-model="settingsForm.templatePath" allow-clear />
               </a-form-item>
+              <a-form-item field="referenceLanguage" :label="$t('project.reference_language')">
+                <a-select
+                  v-model="settingsForm.referenceLanguage"
+                  :options="languageList.map((l) => ({ label: l.name, value: l.code }))"
+                />
+              </a-form-item>
 
               <a-form-item>
-                <a-button type="primary" html-type="submit" :loading="settingsSaving">{{ $t('project_detail.save_settings') }}</a-button>
+                <a-space>
+                  <a-button type="primary" html-type="submit" :loading="settingsSaving">{{ $t('project_detail.save_settings') }}</a-button>
+                  <a-popconfirm
+                    :content="$t('project_detail.delete_project_confirm')"
+                    @ok="confirmDeleteProject"
+                  >
+                    <a-button status="danger" :loading="deletingProject">{{ $t('project_detail.delete_project') }}</a-button>
+                  </a-popconfirm>
+                </a-space>
               </a-form-item>
             </a-form>
           </a-tab-pane>

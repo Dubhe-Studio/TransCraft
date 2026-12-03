@@ -6,6 +6,7 @@ import type { Connect, Plugin } from 'vite'
 import { SLUG_MAX_LENGTH, SLUG_PATTERN } from '../src/slug.js'
 import type {
   AdminUser,
+  ImportResult,
   InviteCode,
   LanguageInfo,
   LanguageMember,
@@ -225,23 +226,62 @@ const emptyStats: ProgressStats = {
   comments: 0,
 }
 
-// 仪表盘项目进度为项目下各部件统计的汇总：条数类字段合计，百分比按部件数平均；每次请求实时合成以跟随部件增改
-function followedProgress(): ProjectProgress[] {
-  return projects.map((p) => {
-    const statsList = parts.filter((part) => part.projectId === p.id).map((part) => partStats[part.id] ?? emptyStats)
-    const sum = (pick: (s: ProgressStats) => number) => statsList.reduce((total, s) => total + pick(s), 0)
+// 按语言推导部件的示意进度：当部件已有该语言进度时按真实/预设百分比缩放，保证切换工作语言时仪表盘和项目页数值产生合理变化
+function partStatsForLanguage(partId: number, language: string): ProgressStats {
+  const base = partStats[partId] ?? emptyStats
+  const langRows = languageProgressForPart(partId)
+  const matched = langRows.find((r) => r.code === language)
+  if (!matched && language) {
+    // 部件尚未包含该语言时，视为 0%
     return {
-      ...p,
-      translatedPercent: statsList.length ? Math.round(sum((s) => s.translatedPercent) / statsList.length) : 0,
-      incompleteStrings: sum((s) => s.incompleteStrings),
-      incompleteWords: sum((s) => s.incompleteWords),
-      incompleteChars: sum((s) => s.incompleteChars),
-      untranslatedStrings: sum((s) => s.untranslatedStrings),
-      failingChecks: sum((s) => s.failingChecks),
-      suggestions: sum((s) => s.suggestions),
-      comments: sum((s) => s.comments),
+      ...base,
+      translatedPercent: 0,
+      untranslatedStrings: base.incompleteStrings > 0 ? base.incompleteStrings : 16,
     }
-  })
+  }
+  const percent = matched?.translatedPercent ?? base.translatedPercent
+  if (!language || language === 'zh_cn') {
+    return { ...base, translatedPercent: percent }
+  }
+  const scale = base.translatedPercent > 0 && base.translatedPercent < 100
+    ? (100 - percent) / (100 - base.translatedPercent)
+    : (100 - percent) / 100
+  const baseCount = base.untranslatedStrings > 0 ? base.untranslatedStrings : 500
+  const untranslated = Math.max(0, Math.round(baseCount * scale))
+  const incompleteStrings = Math.max(untranslated, Math.round((base.incompleteStrings || baseCount) * scale))
+  return {
+    ...base,
+    translatedPercent: percent,
+    incompleteStrings,
+    incompleteWords: Math.max(0, Math.round((base.incompleteWords || baseCount * 6) * scale)),
+    incompleteChars: Math.max(0, Math.round((base.incompleteChars || baseCount * 32) * scale)),
+    untranslatedStrings: untranslated,
+  }
+}
+
+// 仪表盘项目进度为关注项目下各部件统计的汇总：条数类字段合计，百分比按部件数平均
+function followedProgress(language: string): ProjectProgress[] {
+  const followedIds = new Set(followed.map((f) => f.id))
+  return projects
+    .filter((p) => followedIds.has(p.id))
+    .map((p) => {
+      const statsList = parts
+        .filter((part) => part.projectId === p.id)
+        .map((part) => partStatsForLanguage(part.id, language))
+      const sum = (pick: (s: ProgressStats) => number) => statsList.reduce((total, s) => total + pick(s), 0)
+      return {
+        ...p,
+        followed: true,
+        translatedPercent: statsList.length ? Math.round(sum((s) => s.translatedPercent) / statsList.length) : 0,
+        incompleteStrings: sum((s) => s.incompleteStrings),
+        incompleteWords: sum((s) => s.incompleteWords),
+        incompleteChars: sum((s) => s.incompleteChars),
+        untranslatedStrings: sum((s) => s.untranslatedStrings),
+        failingChecks: sum((s) => s.failingChecks),
+        suggestions: sum((s) => s.suggestions),
+        comments: sum((s) => s.comments),
+      }
+    })
 }
 
 // 各语言完成情况的示意百分比，简体中文用条目数据实时计算故不在此列出
@@ -251,31 +291,48 @@ const partLanguagePercents: Record<number, Record<string, number>> = {
   30: { ja_jp: 40, ko_kr: 25 },
 }
 
-// 部件在单个语言下的完成情况：简体中文按条目与已存译文实测，其余语言取预设示意值；无条目的部件没有进度可言，返回空
+const partRemovedLanguages: Record<number, Set<string>> = {}
+
+// 部件在单个语言下的完成情况：简体中文与手动保存过译文的语言按条目与已存译文实测，其余语言取预设示意值
 function languageProgressForPart(partId: number): LanguageProgress[] {
   const list = entries[partId] ?? []
   const total = list.length
-  if (total === 0) return []
   const nameOf = (code: string) => languages.find((l) => l.code === code)?.name ?? code
-  const zhTranslated = list.filter((e) => (savedTargets[`${partId}|zh_cn|${e.key}`] ?? e.zhCn) !== '').length
-  // 简体中文的条数来自实测，百分比由条数推导；预设语言只有百分比示意值，未完成条数由百分比推导
-  const rows: LanguageProgress[] = [
-    { code: 'en_us', name: nameOf('en_us'), translatedPercent: 100, untranslatedStrings: 0, totalStrings: total },
-    {
-      code: 'zh_cn',
-      name: nameOf('zh_cn'),
-      translatedPercent: Math.round((zhTranslated / total) * 100),
-      untranslatedStrings: total - zhTranslated,
-      totalStrings: total,
-    },
-    ...Object.entries(partLanguagePercents[partId] ?? {}).map(([code, percent]) => ({
+  const presetMap = partLanguagePercents[partId] ?? {}
+  const removed = partRemovedLanguages[partId] ?? new Set<string>()
+  const codes = new Set<string>(['en_us', 'zh_cn', ...Object.keys(presetMap)])
+  for (const key of removed) {
+    codes.delete(key)
+  }
+  const rows: LanguageProgress[] = [...codes].map((code) => {
+    if (total === 0) {
+      return { code, name: nameOf(code), translatedPercent: 0, untranslatedStrings: 0, totalStrings: 0 }
+    }
+    if (code === 'en_us') {
+      return { code, name: nameOf(code), translatedPercent: 100, untranslatedStrings: 0, totalStrings: total }
+    }
+    const hasSavedForLang = list.some((e) => savedTargets[`${partId}|${code}|${e.key}`] !== undefined)
+    if (code === 'zh_cn' || hasSavedForLang) {
+      const translated = list.filter(
+        (e) => (savedTargets[`${partId}|${code}|${e.key}`] ?? (code === 'zh_cn' ? e.zhCn : '')) !== '',
+      ).length
+      return {
+        code,
+        name: nameOf(code),
+        translatedPercent: Math.round((translated / total) * 100),
+        untranslatedStrings: total - translated,
+        totalStrings: total,
+      }
+    }
+    const percent = presetMap[code] ?? 0
+    return {
       code,
       name: nameOf(code),
       translatedPercent: percent,
       untranslatedStrings: Math.round((total * (100 - percent)) / 100),
       totalStrings: total,
-    })),
-  ]
+    }
+  })
   return rows.sort((a, b) => b.translatedPercent - a.translatedPercent || a.code.localeCompare(b.code))
 }
 
@@ -316,6 +373,45 @@ const languageMembers: Record<string, LanguageMember[]> = {
 // slug 规则与前端 src/slug.ts 共用同一口径，避免规则调整时两边漂移
 function validSlug(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= SLUG_MAX_LENGTH && SLUG_PATTERN.test(value)
+}
+
+function hasProjectManageAccess(projectId: number): boolean {
+  if (sessionUser.role === 'admin' || sessionUser.role === 'owner') {
+    return true
+  }
+  const role = (members[projectId] ?? []).find((m) => m.username === sessionUser.username)?.role
+  return role === 'owner' || role === 'maintainer'
+}
+
+// 统一部件管理权限口径：站点管理员/所有者、项目所有者/维护者，或显式任命为该部件的维护者
+function hasPartManageAccess(part: Part): boolean {
+  if (hasProjectManageAccess(part.projectId)) {
+    return true
+  }
+  const partRole = (partMembers[part.id] ?? []).find((m) => m.username === sessionUser.username)?.role
+  return partRole === 'maintainer'
+}
+
+// 统一批准权限口径：具备部件管理权、属于含批准权限的项目用户组，或在当前语言下担任校对
+function hasApproveAccess(part: Part, language?: string): boolean {
+  if (hasPartManageAccess(part)) {
+    return true
+  }
+  const inApproveGroup = (projectGroupData[part.projectId] ?? []).some(
+    (g) => g.permissions.includes('approve') && g.members.includes(sessionUser.username),
+  )
+  if (inApproveGroup) {
+    return true
+  }
+  if (language) {
+    const langRole = (languageMembers[`${part.id}|${language}`] ?? []).find(
+      (m) => m.username === sessionUser.username,
+    )?.role
+    if (langRole === 'proofreader') {
+      return true
+    }
+  }
+  return false
 }
 
 // 项目与部件详情接口同时接受数字 id 与 slug，供前端按地址段解析
@@ -635,12 +731,30 @@ async function route(
 
   if (req.method === 'GET' && path === '/api/projects/followed') {
     if (!requireAuth(req, res)) return
-    sendJson(res, 200, followed)
+    sendJson(res, 200, followed.map((p) => ({ ...p, followed: true })))
+    return
+  }
+  if (req.method === 'GET' && path === '/api/projects/manageable') {
+    if (!requireAuth(req, res)) return
+    const list = projects
+      .filter((p) => p.role === 'owner' || p.role === 'maintainer' || hasProjectManageAccess(p.id))
+      .map((p) => ({
+        id: p.id,
+        slug: p.slug,
+        name: p.name,
+        namespace: p.namespace,
+        description: p.description,
+        createdBy: p.createdBy,
+        lastContributionAt: p.lastContributionAt,
+        followed: followed.some((f) => f.id === p.id),
+      }))
+    sendJson(res, 200, list)
     return
   }
   if (req.method === 'GET' && path === '/api/projects/followed/progress') {
     if (!requireAuth(req, res)) return
-    sendJson(res, 200, followedProgress())
+    const lang = queryParam(req, 'lang')
+    sendJson(res, 200, followedProgress(lang))
     return
   }
   if (req.method === 'GET' && path === '/api/projects') {
@@ -654,6 +768,7 @@ async function route(
       description: p.description,
       createdBy: p.createdBy,
       lastContributionAt: p.lastContributionAt,
+      followed: followed.some((f) => f.id === p.id),
     }))
     if (sort === 'creator') {
       list.sort((a, b) => a.createdBy.localeCompare(b.createdBy) || a.name.localeCompare(b.name))
@@ -701,6 +816,9 @@ async function route(
       role: 'owner',
     }
     projects.push(created)
+    members[created.id] = [
+      { username: sessionUser.username, displayName: sessionUser.displayName, avatarUrl: sessionUser.avatarUrl, role: 'owner' },
+    ]
     followed.push({
       id: created.id,
       slug: created.slug,
@@ -722,11 +840,67 @@ async function route(
       sendJson(res, 404, { message: '项目不存在' })
       return
     }
-    sendJson(res, 200, found)
+    sendJson(res, 200, { ...found, followed: followed.some((f) => f.id === found.id) })
+    return
+  }
+  const projectFollowMatch = /^\/api\/projects\/(\d+)\/follow$/.exec(path)
+  if (projectFollowMatch && req.method === 'POST') {
+    if (!requireAuth(req, res)) return
+    const projectId = Number(projectFollowMatch[1])
+    const found = projects.find((p) => p.id === projectId)
+    if (!found) {
+      sendJson(res, 404, { message: '项目不存在' })
+      return
+    }
+    if (!followed.some((f) => f.id === projectId)) {
+      followed.push({
+        id: found.id,
+        slug: found.slug,
+        name: found.name,
+        namespace: found.namespace,
+        description: found.description,
+        createdBy: found.createdBy,
+        lastContributionAt: found.lastContributionAt,
+      })
+    }
+    sendJson(res, 204, undefined)
+    return
+  }
+  if (projectFollowMatch && req.method === 'DELETE') {
+    if (!requireAuth(req, res)) return
+    const projectId = Number(projectFollowMatch[1])
+    const idx = followed.findIndex((f) => f.id === projectId)
+    if (idx >= 0) {
+      followed.splice(idx, 1)
+    }
+    sendJson(res, 204, undefined)
     return
   }
   // 变更接口只按数字 id 寻址，slug 仅用于详情查询，与真实接口契约一致
   const projectPutMatch = /^\/api\/projects\/(\d+)$/.exec(path)
+  if (projectPutMatch && req.method === 'DELETE') {
+    if (!requireAuth(req, res)) return
+    const projectId = Number(projectPutMatch[1])
+    const idx = projects.findIndex((p) => p.id === projectId)
+    if (idx < 0) {
+      sendJson(res, 404, { message: '项目不存在' })
+      return
+    }
+    projects.splice(idx, 1)
+    const followIdx = followed.findIndex((f) => f.id === projectId)
+    if (followIdx >= 0) {
+      followed.splice(followIdx, 1)
+    }
+    for (let i = parts.length - 1; i >= 0; i -= 1) {
+      if (parts[i].projectId === projectId) {
+        parts.splice(i, 1)
+      }
+    }
+    delete members[projectId]
+    delete projectGroupData[projectId]
+    sendJson(res, 204, undefined)
+    return
+  }
   if (projectPutMatch && req.method === 'PUT') {
     if (!requireAuth(req, res)) return
     const found = projects.find((p) => p.id === Number(projectPutMatch[1]))
@@ -806,9 +980,10 @@ async function route(
   if (req.method === 'GET' && projectProgressMatch) {
     if (!requireAuth(req, res)) return
     const projectId = Number(projectProgressMatch[1])
+    const lang = queryParam(req, 'lang')
     const list: PartProgress[] = parts
       .filter((p) => p.projectId === projectId)
-      .map((p) => ({ ...p, ...(partStats[p.id] ?? emptyStats) }))
+      .map((p) => ({ ...p, ...partStatsForLanguage(p.id, lang) }))
     sendJson(res, 200, list)
     return
   }
@@ -895,17 +1070,32 @@ async function route(
       sendJson(res, 404, { message: '部件不存在' })
       return
     }
-    const myRole = (members[found.projectId] ?? []).find((m) => m.username === sessionUser.username)?.role
-    const inApproveGroup = (projectGroupData[found.projectId] ?? []).some(
-      (g) => g.permissions.includes('approve') && g.members.includes(sessionUser.username),
-    )
+    const lang = queryParam(req, 'lang')
     const detail: PartDetail = {
       ...found,
       projectName: projects.find((p) => p.id === found.projectId)?.name ?? '',
       referenceLanguage: projects.find((p) => p.id === found.projectId)?.referenceLanguage ?? '',
-      canApprove: myRole === 'owner' || myRole === 'maintainer' || inApproveGroup,
+      canManage: hasPartManageAccess(found),
+      canApprove: hasApproveAccess(found, lang),
     }
     sendJson(res, 200, detail)
+    return
+  }
+  if (req.method === 'DELETE' && partMatch) {
+    if (!requireAuth(req, res)) return
+    const partId = Number(partMatch[1])
+    const idx = parts.findIndex((p) => p.id === partId)
+    if (idx < 0) {
+      sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(parts[idx])) {
+      sendJson(res, 403, { message: '没有管理部件权限' })
+      return
+    }
+    parts.splice(idx, 1)
+    delete partMembers[partId]
+    sendJson(res, 204, undefined)
     return
   }
   if (req.method === 'PUT' && partMatch) {
@@ -956,6 +1146,61 @@ async function route(
     sendJson(res, 200, languageProgressForPart(partId))
     return
   }
+  if (req.method === 'POST' && partLanguagesMatch) {
+    if (!requireAuth(req, res)) return
+    const partId = Number(partLanguagesMatch[1])
+    const found = parts.find((p) => p.id === partId)
+    if (!found) {
+      sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(found)) {
+      sendJson(res, 403, { message: '没有管理部件权限' })
+      return
+    }
+    const body = await readBody(req)
+    const code = typeof body.code === 'string' ? body.code.trim() : ''
+    if (!languages.some((l) => l.code === code)) {
+      sendJson(res, 400, { message: '不支持的语言代码' })
+      return
+    }
+    if (languageProgressForPart(partId).some((l) => l.code === code)) {
+      sendJson(res, 409, { message: '该语言已存在' })
+      return
+    }
+    partRemovedLanguages[partId]?.delete(code)
+    partLanguagePercents[partId] = partLanguagePercents[partId] ?? {}
+    partLanguagePercents[partId][code] = 0
+    sendJson(res, 200, languageProgressForPart(partId))
+    return
+  }
+
+  const removePartLanguageMatch = /^\/api\/parts\/(\d+)\/languages\/([^/]+)$/.exec(path)
+  if (req.method === 'DELETE' && removePartLanguageMatch) {
+    if (!requireAuth(req, res)) return
+    const partId = Number(removePartLanguageMatch[1])
+    const code = decodeURIComponent(removePartLanguageMatch[2])
+    const found = parts.find((p) => p.id === partId)
+    if (!found) {
+      sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(found)) {
+      sendJson(res, 403, { message: '没有管理部件权限' })
+      return
+    }
+    const refLang = projects.find((p) => p.id === found.projectId)?.referenceLanguage ?? 'en_us'
+    if (code === refLang) {
+      sendJson(res, 400, { message: '不能移除项目的参考语言' })
+      return
+    }
+    delete partLanguagePercents[partId]?.[code]
+    const removed = partRemovedLanguages[partId] ?? new Set<string>()
+    removed.add(code)
+    partRemovedLanguages[partId] = removed
+    sendJson(res, 204, undefined)
+    return
+  }
 
   // 按地址段解析部件：详情、语言列表、成员配置都走这条 slug 路径
   const partSlugMatch = /^\/api\/projects\/([^/]+)\/parts\/([^/]+)$/.exec(path)
@@ -966,15 +1211,13 @@ async function route(
       sendJson(res, 404, { message: '部件不存在' })
       return
     }
-    const myRole = (members[found.projectId] ?? []).find((m) => m.username === sessionUser.username)?.role
-    const inApproveGroup = (projectGroupData[found.projectId] ?? []).some(
-      (g) => g.permissions.includes('approve') && g.members.includes(sessionUser.username),
-    )
+    const lang = queryParam(req, 'lang')
     const detail: PartDetail = {
       ...found,
       projectName: projects.find((p) => p.id === found.projectId)?.name ?? '',
       referenceLanguage: projects.find((p) => p.id === found.projectId)?.referenceLanguage ?? '',
-      canApprove: myRole === 'owner' || myRole === 'maintainer' || inApproveGroup,
+      canManage: hasPartManageAccess(found),
+      canApprove: hasApproveAccess(found, lang),
     }
     sendJson(res, 200, detail)
     return
@@ -1152,6 +1395,45 @@ async function route(
     return
   }
 
+  const importEntriesMatch = /^\/api\/parts\/(\d+)\/entries\/import$/.exec(path)
+  if (req.method === 'POST' && importEntriesMatch) {
+    if (!requireAuth(req, res)) return
+    const partId = Number(importEntriesMatch[1])
+    const lang = queryParam(req, 'lang')
+    const partEntriesList = entries[partId]
+    if (!partEntriesList) {
+      sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    const body = await readBody(req)
+    const rawEntries = body.entries
+    const overwrite = Boolean(body.overwrite)
+    if (!rawEntries || typeof rawEntries !== 'object' || Array.isArray(rawEntries)) {
+      sendJson(res, 400, { message: '请提供平铺键值 JSON 对象' })
+      return
+    }
+    let imported = 0
+    let skipped = 0
+    const record = rawEntries as Record<string, unknown>
+    for (const item of partEntriesList) {
+      const incoming = record[item.key]
+      if (typeof incoming !== 'string' || !incoming) {
+        continue
+      }
+      const current = savedTargets[`${partId}|${lang}|${item.key}`] ?? (lang === 'zh_cn' ? item.zhCn : '')
+      if (current && !overwrite) {
+        skipped += 1
+        continue
+      }
+      savedTargets[`${partId}|${lang}|${item.key}`] = incoming
+      delete savedApproved[`${partId}|${lang}|${item.key}`]
+      imported += 1
+    }
+    const result: ImportResult = { imported, skipped }
+    sendJson(res, 200, result)
+    return
+  }
+
   const approveMatch = /^\/api\/parts\/(\d+)\/entries\/([^/]+)\/approve$/.exec(path)
   if (req.method === 'POST' && approveMatch) {
     if (!requireAuth(req, res)) return
@@ -1164,12 +1446,7 @@ async function route(
       sendJson(res, 404, { message: '条目不存在' })
       return
     }
-    // 与部件详情 canApprove 同一判定：所有者/维护者或含批准权限的用户组成员
-    const myRole = (members[ownerPart.projectId] ?? []).find((m) => m.username === sessionUser.username)?.role
-    const inApproveGroup = (projectGroupData[ownerPart.projectId] ?? []).some(
-      (g) => g.permissions.includes('approve') && g.members.includes(sessionUser.username),
-    )
-    if (myRole !== 'owner' && myRole !== 'maintainer' && !inApproveGroup) {
+    if (!hasApproveAccess(ownerPart, lang)) {
       sendJson(res, 403, { message: '没有批准权限' })
       return
     }
@@ -1237,11 +1514,7 @@ async function route(
       sendJson(res, 404, { message: '条目不存在' })
       return
     }
-    const myRole = (members[ownerPart.projectId] ?? []).find((m) => m.username === sessionUser.username)?.role
-    const inApproveGroup = (projectGroupData[ownerPart.projectId] ?? []).some(
-      (g) => g.permissions.includes('approve') && g.members.includes(sessionUser.username),
-    )
-    if (myRole !== 'owner' && myRole !== 'maintainer' && !inApproveGroup) {
+    if (!hasApproveAccess(ownerPart, lang)) {
       sendJson(res, 403, { message: '没有批准权限' })
       return
     }
@@ -1275,11 +1548,7 @@ async function route(
       sendJson(res, 404, { message: '条目不存在' })
       return
     }
-    const myRole = (members[ownerPart.projectId] ?? []).find((m) => m.username === sessionUser.username)?.role
-    const inApproveGroup = (projectGroupData[ownerPart.projectId] ?? []).some(
-      (g) => g.permissions.includes('approve') && g.members.includes(sessionUser.username),
-    )
-    if (myRole !== 'owner' && myRole !== 'maintainer' && !inApproveGroup) {
+    if (!hasApproveAccess(ownerPart, lang)) {
       sendJson(res, 403, { message: '没有批准权限' })
       return
     }

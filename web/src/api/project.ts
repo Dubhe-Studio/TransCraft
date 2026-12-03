@@ -14,6 +14,22 @@ export function followedProjects(): Promise<ProjectSummary[]> {
   return get<ProjectSummary[]>('/projects/followed')
 }
 
+export function manageableProjects(): Promise<ProjectSummary[]> {
+  return get<ProjectSummary[]>('/projects/manageable')
+}
+
+export function followProject(id: number): Promise<void> {
+  return post<void>(`/projects/${id}/follow`)
+}
+
+export function unfollowProject(id: number): Promise<void> {
+  return del<void>(`/projects/${id}/follow`)
+}
+
+export function deleteProject(id: number): Promise<void> {
+  return del<void>(`/projects/${id}`)
+}
+
 // 站点全部项目的排序维度
 export type ProjectSort = 'name' | 'creator' | 'activity'
 

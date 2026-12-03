@@ -8,10 +8,12 @@ defineProps<{
   rows: ProgressRow[]
   // 名称列的表头文案，如"项目"或"部件"
   nameLabel: string
+  clickableMetrics?: boolean
 }>()
 
 const emit = defineEmits<{
   rowClick: [row: ProgressRow]
+  metricClick: [row: ProgressRow, filter: 'untranslated']
 }>()
 
 const localeStore = useLocaleStore()
@@ -52,7 +54,13 @@ const localeStore = useLocaleStore()
           <span class="progress-table__cell progress-table__cell--number">{{ formatNumber(row.incompleteStrings, localeStore.current.bcp47) }}</span>
           <span class="progress-table__cell progress-table__cell--number">{{ formatNumber(row.incompleteWords, localeStore.current.bcp47) }}</span>
           <span class="progress-table__cell progress-table__cell--number">{{ formatNumber(row.incompleteChars, localeStore.current.bcp47) }}</span>
-          <span class="progress-table__cell progress-table__cell--number">{{ formatNumber(row.untranslatedStrings, localeStore.current.bcp47) }}</span>
+          <span
+            class="progress-table__cell progress-table__cell--number"
+            :class="{ 'progress-table__cell--metric-link': clickableMetrics }"
+            @click="clickableMetrics && ($event.stopPropagation(), emit('metricClick', row, 'untranslated'))"
+          >
+            {{ formatNumber(row.untranslatedStrings, localeStore.current.bcp47) }}
+          </span>
           <span class="progress-table__cell progress-table__cell--number">{{ formatNumber(row.failingChecks, localeStore.current.bcp47) }}</span>
           <span class="progress-table__cell progress-table__cell--number">{{ formatNumber(row.suggestions, localeStore.current.bcp47) }}</span>
           <span class="progress-table__cell progress-table__cell--number">{{ formatNumber(row.comments, localeStore.current.bcp47) }}</span>
@@ -120,6 +128,14 @@ const localeStore = useLocaleStore()
 
     &--percent {
       color: rgb(var(--success-6));
+    }
+
+    &--metric-link {
+      color: rgb(var(--primary-6));
+
+      &:hover {
+        text-decoration: underline;
+      }
     }
   }
 

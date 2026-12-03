@@ -1,5 +1,6 @@
 import { del, get, post, put } from './client'
 import type {
+  ImportResult,
   LanguageMember,
   LanguageProgress,
   LanguageRole,
@@ -17,13 +18,39 @@ export function createPart(input: PartInput): Promise<Part> {
   return post<Part>('/parts', input)
 }
 
-export function partDetail(id: number): Promise<PartDetail> {
-  return get<PartDetail>(`/parts/${id}`)
+export function partDetail(id: number, language?: string): Promise<PartDetail> {
+  const query = language ? `?lang=${encodeURIComponent(language)}` : ''
+  return get<PartDetail>(`/parts/${id}${query}`)
 }
 
 // 部件页面一律以项目 slug + 部件 slug 寻址，内部接口再按返回的 id 调用
-export function partDetailBySlug(projectSlug: string, partSlug: string): Promise<PartDetail> {
-  return get<PartDetail>(`/projects/${encodeURIComponent(projectSlug)}/parts/${encodeURIComponent(partSlug)}`)
+export function partDetailBySlug(projectSlug: string, partSlug: string, language?: string): Promise<PartDetail> {
+  const query = language ? `?lang=${encodeURIComponent(language)}` : ''
+  return get<PartDetail>(`/projects/${encodeURIComponent(projectSlug)}/parts/${encodeURIComponent(partSlug)}${query}`)
+}
+
+export function deletePart(id: number): Promise<void> {
+  return del<void>(`/parts/${id}`)
+}
+
+export function addPartLanguage(id: number, code: string): Promise<LanguageProgress[]> {
+  return post<LanguageProgress[]>(`/parts/${id}/languages`, { code })
+}
+
+export function removePartLanguage(id: number, code: string): Promise<void> {
+  return del<void>(`/parts/${id}/languages/${encodeURIComponent(code)}`)
+}
+
+export function importPartTranslations(
+  id: number,
+  language: string,
+  entries: Record<string, string>,
+  overwrite: boolean,
+): Promise<ImportResult> {
+  return post<ImportResult>(
+    `/parts/${id}/entries/import?lang=${encodeURIComponent(language)}`,
+    { entries, overwrite },
+  )
 }
 
 export function partLanguageProgressBySlug(projectSlug: string, partSlug: string): Promise<LanguageProgress[]> {

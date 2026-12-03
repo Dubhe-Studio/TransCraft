@@ -73,7 +73,9 @@ function openProject(row: ProgressRow) {
         v-else
         :rows="projects"
         :name-label="$t('common.project')"
+        clickable-metrics
         @row-click="openProject"
+        @metric-click="openProject"
       />
     </a-spin>
   </div>

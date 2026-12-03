@@ -6,12 +6,15 @@ import { useI18n } from 'vue-i18n'
 import { Message } from '@arco-design/web-vue'
 import { projectDetail } from '../api/project'
 import {
+  addPartLanguage,
   addPartMember,
+  deletePart,
   partDetailBySlug,
   partLanguageProgressBySlug,
   partMembers,
   removePartMember,
 } from '../api/part'
+import { useSiteStore } from '../stores/site'
 import { toLangSegment } from '../langSegment'
 import type {
   LanguageProgress as LanguageProgressRow,
@@ -28,6 +31,7 @@ const { t } = useI18n()
 
 const route = useRoute()
 const router = useRouter()
+const site = useSiteStore()
 
 // slug 可被配置弹窗修改，始终从地址实时取
 const projectSlug = computed(() => String(route.params.slug))
@@ -40,8 +44,8 @@ const memberList = ref<PartMember[]>([])
 const loading = ref(true)
 const loadError = ref('')
 
-// 项目所有者/维护者可配置部件成员与部件配置
-const canManage = computed(() => project.value?.role === 'owner' || project.value?.role === 'maintainer')
+// 综合判定部件管理权限：站点管理员、项目所有者/维护者或部件级维护者
+const canManage = computed(() => Boolean(part.value?.canManage))
 
 function roleLabel(role: PartRole): string {
   return t(`member.role.${role}`)
@@ -116,6 +120,58 @@ function onModalClosed() {
   editingPart.value = null
 }
 
+const deletingPart = ref(false)
+
+async function confirmDeletePart() {
+  if (!part.value) return
+  deletingPart.value = true
+  try {
+    await deletePart(part.value.id)
+    Message.success(t('part_detail.part_deleted'))
+    await router.replace({ name: 'project-detail', params: { slug: projectSlug.value } })
+  } catch (error) {
+    console.error('删除部件失败:', error)
+    Message.error(error instanceof Error ? error.message : t('project_detail.delete_failed'))
+  } finally {
+    deletingPart.value = false
+  }
+}
+
+// 添加语言
+const addLangVisible = ref(false)
+const addLangCode = ref('')
+const addLangSubmitting = ref(false)
+
+const availableLanguages = computed(() => {
+  const existing = new Set(languageRows.value.map((r) => r.code))
+  return site.languages.filter((l) => !existing.has(l.code))
+})
+
+function openAddLanguage() {
+  addLangCode.value = ''
+  addLangVisible.value = true
+}
+
+async function submitAddLanguage(): Promise<boolean> {
+  if (!part.value) return false
+  if (!addLangCode.value) {
+    Message.error(t('part_detail.language_required'))
+    return false
+  }
+  addLangSubmitting.value = true
+  try {
+    languageRows.value = await addPartLanguage(part.value.id, addLangCode.value)
+    Message.success(t('part_detail.language_added'))
+    return true
+  } catch (error) {
+    console.error('添加语言失败:', error)
+    Message.error(error instanceof Error ? error.message : t('part_detail.language_add_failed'))
+    return false
+  } finally {
+    addLangSubmitting.value = false
+  }
+}
+
 // 添加成员
 const addVisible = ref(false)
 const addForm = reactive<{ username: string; role: PartRole }>({ username: '', role: 'translator' })
@@ -185,11 +241,24 @@ async function confirmRemove(member: PartMember) {
           </div>
           <a-space>
             <a-button v-if="canManage" @click="openEdit">{{ $t('part_detail.edit_config') }}</a-button>
+            <a-popconfirm
+              v-if="canManage"
+              :content="$t('part_detail.delete_part_confirm')"
+              @ok="confirmDeletePart"
+            >
+              <a-button status="danger" :loading="deletingPart">{{ $t('part_detail.delete_part') }}</a-button>
+            </a-popconfirm>
           </a-space>
         </div>
 
         <a-tabs default-active-key="languages">
           <a-tab-pane key="languages" :title="$t('part_detail.tab_languages')">
+            <div v-if="canManage" class="part-detail__tab-actions">
+              <a-button type="primary" :disabled="availableLanguages.length === 0" @click="openAddLanguage">
+                <template #icon><icon-plus /></template>
+                {{ $t('part_detail.add_language') }}
+              </a-button>
+            </div>
             <a-empty v-if="languageRows.length === 0" :description="$t('part_detail.no_languages')" />
             <LanguageProgress v-else :rows="languageRows" link @row-click="openLanguage" />
           </a-tab-pane>
@@ -232,6 +301,19 @@ async function confirmRemove(member: PartMember) {
           @saved="onPartSaved"
           @closed="onModalClosed"
         />
+
+        <a-modal v-model:visible="addLangVisible" :title="$t('part_detail.add_language')" :ok-loading="addLangSubmitting" :on-before-ok="submitAddLanguage">
+          <a-form :model="{ code: addLangCode }" layout="vertical">
+            <a-form-item :label="$t('menubar.work_language')" required>
+              <a-select
+                v-model="addLangCode"
+                allow-search
+                :placeholder="$t('part_detail.select_language_placeholder')"
+                :options="availableLanguages.map((l) => ({ label: `${l.name} (${l.code})`, value: l.code }))"
+              />
+            </a-form-item>
+          </a-form>
+        </a-modal>
 
         <a-modal v-model:visible="addVisible" :title="$t('member.add_part_title')" :ok-loading="addSubmitting" :on-before-ok="submitAddMember">
           <a-form :model="addForm" layout="vertical">

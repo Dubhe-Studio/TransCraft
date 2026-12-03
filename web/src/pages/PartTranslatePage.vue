@@ -15,6 +15,7 @@ import {
   saveTranslation,
 } from '../api/part'
 import { formatDate } from '../format'
+import { downloadTranslationJson } from '../jsonLangFile'
 import { fromLangSegment, toLangSegment } from '../langSegment'
 import { checkTranslationFormat } from '../translationCheck'
 import type {
@@ -154,7 +155,7 @@ async function load() {
   loading.value = true
   loadError.value = ''
   try {
-    const partInfo = await partDetailBySlug(projectSlug.value, partSlug.value)
+    const partInfo = await partDetailBySlug(projectSlug.value, partSlug.value, language.value)
     if (seq !== loadSeq) return
     partId.value = partInfo.id
     const [list, langRows] = await Promise.all([
@@ -176,7 +177,7 @@ async function load() {
   }
 }
 
-// 同部件下切换目标语言时仅重载条目，保留筛选条件与搜索关键词
+// 同部件下切换目标语言时同步刷新语言级批准权限与条目，保留筛选条件与搜索关键词
 async function reloadLanguageEntries() {
   if (!partId.value) {
     await load()
@@ -186,8 +187,12 @@ async function reloadLanguageEntries() {
   entriesLoading.value = true
   loadError.value = ''
   try {
-    const list = await partEntries(partId.value, language.value)
+    const [partInfo, list] = await Promise.all([
+      partDetailBySlug(projectSlug.value, partSlug.value, language.value),
+      partEntries(partId.value, language.value),
+    ])
     if (seq !== loadSeq) return
+    part.value = partInfo
     applyEntries(list)
   } catch (error) {
     if (seq !== loadSeq) return
@@ -198,6 +203,11 @@ async function reloadLanguageEntries() {
       entriesLoading.value = false
     }
   }
+}
+
+function exportJson() {
+  downloadTranslationJson(`${language.value}.json`, entries.value)
+  Message.success(t('part_language.exported'))
 }
 
 let suggestionsSeq = 0
@@ -533,6 +543,7 @@ async function handleRejectSuggestion(item: TranslationSuggestion) {
                 <LanguageProgress :rows="languageRows" />
               </template>
             </a-popover>
+            <a-button @click="exportJson">{{ $t('part_language.export_json') }}</a-button>
           </a-space>
         </div>
 

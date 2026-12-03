@@ -7,11 +7,15 @@ import { Message } from '@arco-design/web-vue'
 import { projectDetail } from '../api/project'
 import {
   addLanguageMember,
+  importPartTranslations,
   languageMembers,
   partDetailBySlug,
+  partEntries,
   partLanguageProgressBySlug,
   removeLanguageMember,
+  removePartLanguage,
 } from '../api/part'
+import { downloadTranslationJson, parseFlatTranslationJson } from '../jsonLangFile'
 import { fromLangSegment, toLangSegment } from '../langSegment'
 import { formatNumber } from '../format'
 import { useLocaleStore } from '@/i18n'
@@ -41,8 +45,9 @@ const memberList = ref<LanguageMember[]>([])
 const loading = ref(true)
 const loadError = ref('')
 
-// 项目所有者/维护者可配置语言成员
-const canManage = computed(() => project.value?.role === 'owner' || project.value?.role === 'maintainer')
+// 综合判定部件管理权限：站点管理员、项目所有者/维护者或部件级维护者
+const canManage = computed(() => Boolean(part.value?.canManage))
+const isReferenceLanguage = computed(() => part.value?.referenceLanguage === language.value)
 
 function roleLabel(role: LanguageRole): string {
   return t(`member.role.${role}`)
@@ -97,6 +102,93 @@ function openTranslate() {
     name: 'part-translate',
     params: { slug: projectSlug.value, partSlug: partSlug.value, lang: toLangSegment(language.value) },
   })
+}
+
+const exporting = ref(false)
+const importVisible = ref(false)
+const importOverwrite = ref(false)
+const importEntries = ref<Record<string, string> | null>(null)
+const importFileName = ref('')
+const importing = ref(false)
+const removingLang = ref(false)
+
+async function exportJson() {
+  if (!part.value) return
+  exporting.value = true
+  try {
+    const list = await partEntries(part.value.id, language.value)
+    downloadTranslationJson(`${language.value}.json`, list)
+    Message.success(t('part_language.exported'))
+  } catch (error) {
+    console.error('导出语言文件失败:', error)
+    Message.error(error instanceof Error ? error.message : t('part_language.export_failed'))
+  } finally {
+    exporting.value = false
+  }
+}
+
+function openImportModal() {
+  importEntries.value = null
+  importFileName.value = ''
+  importOverwrite.value = false
+  importVisible.value = true
+}
+
+async function onImportFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  try {
+    const raw = await file.text()
+    importEntries.value = parseFlatTranslationJson(raw)
+    importFileName.value = file.name
+  } catch (error) {
+    importEntries.value = null
+    importFileName.value = ''
+    console.error('解析语言文件失败:', error)
+    Message.error(t('part_language.import_invalid_json'))
+  }
+}
+
+async function submitImport(): Promise<boolean> {
+  if (!part.value) return false
+  if (!importEntries.value) {
+    Message.warning(t('part_language.import_file_required'))
+    return false
+  }
+  importing.value = true
+  try {
+    const res = await importPartTranslations(
+      part.value.id,
+      language.value,
+      importEntries.value,
+      importOverwrite.value,
+    )
+    Message.success(t('part_language.imported', { imported: res.imported, skipped: res.skipped }))
+    await load()
+    return true
+  } catch (error) {
+    console.error('导入语言文件失败:', error)
+    Message.error(error instanceof Error ? error.message : t('part_language.import_failed'))
+    return false
+  } finally {
+    importing.value = false
+  }
+}
+
+async function confirmRemoveLanguage() {
+  if (!part.value) return
+  removingLang.value = true
+  try {
+    await removePartLanguage(part.value.id, language.value)
+    Message.success(t('part_language.language_removed'))
+    await router.replace({ name: 'part-detail', params: { slug: projectSlug.value, partSlug: partSlug.value } })
+  } catch (error) {
+    console.error('移除语言失败:', error)
+    Message.error(error instanceof Error ? error.message : t('part_language.remove_language_failed'))
+  } finally {
+    removingLang.value = false
+  }
 }
 
 // 添加成员
@@ -166,9 +258,20 @@ async function confirmRemove(member: LanguageMember) {
               {{ project.name }} · {{ toLangSegment(progress.code) }}
             </a-typography-text>
           </div>
-          <a-button type="primary" @click="openTranslate">
-            {{ $t('part_language.enter_translate') }}
-          </a-button>
+          <a-space wrap>
+            <a-button :loading="exporting" @click="exportJson">{{ $t('part_language.export_json') }}</a-button>
+            <a-button @click="openImportModal">{{ $t('part_language.import_json') }}</a-button>
+            <a-popconfirm
+              v-if="canManage && !isReferenceLanguage"
+              :content="$t('part_language.remove_language_confirm')"
+              @ok="confirmRemoveLanguage"
+            >
+              <a-button status="danger" :loading="removingLang">{{ $t('part_language.remove_language') }}</a-button>
+            </a-popconfirm>
+            <a-button type="primary" @click="openTranslate">
+              {{ $t('part_language.enter_translate') }}
+            </a-button>
+          </a-space>
         </div>
 
         <a-card class="part-language__progress" :bordered="true">
@@ -218,6 +321,20 @@ async function confirmRemove(member: LanguageMember) {
             </a-table-column>
           </template>
         </a-table>
+
+        <a-modal v-model:visible="importVisible" :title="$t('part_language.import_json')" :ok-loading="importing" :on-before-ok="submitImport">
+          <a-form :model="{ overwrite: importOverwrite }" layout="vertical">
+            <a-form-item :label="$t('part_language.import_file')" :extra="$t('part_language.import_hint')" required>
+              <input type="file" accept=".json,application/json" @change="onImportFileChange" />
+              <a-typography-text v-if="importFileName" type="secondary">
+                {{ importFileName }}（{{ Object.keys(importEntries ?? {}).length }}）
+              </a-typography-text>
+            </a-form-item>
+            <a-form-item>
+              <a-checkbox v-model="importOverwrite">{{ $t('part_language.import_overwrite') }}</a-checkbox>
+            </a-form-item>
+          </a-form>
+        </a-modal>
 
         <a-modal v-model:visible="addVisible" :title="$t('member.add_language_title')" :ok-loading="addSubmitting" :on-before-ok="submitAddMember">
           <a-form :model="addForm" layout="vertical">

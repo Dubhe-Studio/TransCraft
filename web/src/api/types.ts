@@ -29,6 +29,7 @@ export interface ProjectSummary {
   createdBy: string
   // 最后一次有译文变更的时间，空串表示尚无贡献
   lastContributionAt: string
+  followed?: boolean
 }
 
 // 项目与部件共用的翻译进度统计口径
@@ -130,8 +131,15 @@ export interface PartDetail extends Part {
   projectName: string
   // 部件所属项目的参考语言，面板据此标注模板语言
   referenceLanguage: string
-  // 当前用户是否可批准译文：所有者/维护者或含批准权限的项目用户组成员
+  // 当前用户是否可管理部件配置、成员与语言列表
+  canManage: boolean
+  // 当前用户是否可批准译文：所有者/维护者、含批准权限的用户组成员或语言校对
   canApprove: boolean
+}
+
+export interface ImportResult {
+  imported: number
+  skipped: number
 }
 
 export interface PartProgress extends Part, ProgressStats {}

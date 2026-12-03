@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Message } from '@arco-design/web-vue'
 import { createPart } from '../api/part'
-import { followedProjects, projectDetail } from '../api/project'
+import { manageableProjects, projectDetail } from '../api/project'
 import { validSlug } from '../slug'
 import type { PartInput, ProjectDetail, ProjectSummary } from '../api/types'
 
@@ -17,8 +17,12 @@ const projects = ref<ProjectSummary[]>([])
 // 同步开关打开时输入留空，展示所选项目的当前配置作为同步来源
 const selectedProject = ref<ProjectDetail | null>(null)
 
-const form = reactive<PartInput>({
-  projectId: 0,
+interface PartFormModel extends Omit<PartInput, 'projectId'> {
+  projectId: number | undefined
+}
+
+const form = reactive<PartFormModel>({
+  projectId: undefined,
   slug: '',
   name: '',
   namespace: '',
@@ -63,7 +67,7 @@ watch(
 
 onMounted(async () => {
   try {
-    projects.value = await followedProjects()
+    projects.value = await manageableProjects()
     // 从项目详情页进入时带上目标项目，避免重复选择
     const queryProject = Number(route.query.project)
     if (queryProject && projects.value.some((p) => p.id === queryProject)) {
@@ -83,7 +87,7 @@ async function submit() {
   }
   // 跳转部件页需要项目 slug，所属项目详情未就绪时不允许提交
   const project = selectedProject.value
-  if (!project) {
+  if (!project || !form.projectId) {
     Message.error(t('part_new.project_config_not_ready'))
     return
   }
@@ -91,6 +95,7 @@ async function submit() {
   try {
     await createPart({
       ...form,
+      projectId: form.projectId,
       slug,
       name: form.name.trim(),
       namespace: form.namespace.trim(),
