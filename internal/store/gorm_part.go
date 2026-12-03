@@ -119,12 +119,11 @@ func (s *gormPartStore) RemoveLanguage(ctx context.Context, partID uint64, langC
 		if err := tx.Where("part_id = ? AND language_code = ?", partID, langCode).Delete(&model.LanguageMember{}).Error; err != nil {
 			return err
 		}
-		for _, table := range []string{"translations", "translation_suggestions"} {
-			if tx.Migrator().HasTable(table) {
-				if err := tx.Table(table).Where("part_id = ? AND language_code = ?", partID, langCode).Delete(nil).Error; err != nil {
-					return err
-				}
-			}
+		if err := tx.Where("part_id = ? AND language_code = ?", partID, langCode).Delete(&model.Translation{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("part_id = ? AND language_code = ?", partID, langCode).Delete(&model.TranslationSuggestion{}).Error; err != nil {
+			return err
 		}
 		return nil
 	})

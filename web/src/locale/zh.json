@@ -238,6 +238,7 @@
     "language_add_failed": "添加语言失败",
     "tab_languages": "语言",
     "tab_members": "成员",
+    "tab_vcs": "版本控制",
     "no_languages": "该部件还没有语言文件"
   },
 
@@ -591,6 +592,45 @@
     "oauth_missing_params": "回调地址缺少 code 或 state 参数，请重新发起登录",
     "oauth_success": "GitHub 登录成功",
     "back_to_login": "返回登录页"
+  },
+
+  "vcs": {
+    "load_failed": "加载版本控制状态失败",
+    "pull_now": "从仓库拉取",
+    "push_now": "提交并推送 ({count})",
+    "refresh": "刷新状态",
+    "pull_success": "拉取完成：同步 {entries} 条源词条、{languages} 种语言",
+    "pull_failed": "从仓库拉取失败",
+    "push_success": "推送成功，已更新 {count} 个语言文件",
+    "push_pr_success": "已更新 {count} 个文件并同步 GitHub 拉取请求",
+    "push_failed": "推送到仓库失败",
+    "last_error": "最近一次同步错误",
+    "sync_state": "同步状态",
+    "state_synced": "已同步",
+    "state_error": "同步异常",
+    "state_never": "尚未同步",
+    "pending_count": "待推送译文",
+    "last_commit": "最新提交",
+    "last_synced_at": "最近同步时间",
+    "token_source": "访问令牌来源",
+    "source_part": "部件级自定义令牌",
+    "source_project": "继承项目级令牌",
+    "source_site": "继承站点级机器人令牌",
+    "source_none": "未配置令牌",
+    "pull_request": "GitHub 拉取请求",
+    "token_override_title": "部件级 GitHub 访问令牌覆盖",
+    "token_override_hint": "用于覆盖项目或站点默认机器人令牌。仅写入加密存储，不回显明文。",
+    "token_placeholder": "输入 GitHub Personal Access Token",
+    "token_required": "请输入访问令牌",
+    "save_token": "保存令牌",
+    "clear_token": "清除覆盖令牌",
+    "token_saved": "访问令牌已保存",
+    "token_cleared": "已清除部件覆盖令牌",
+    "token_save_failed": "保存访问令牌失败",
+    "webhook_title": "GitHub Push Webhook 地址",
+    "copy_webhook": "复制 Webhook 地址",
+    "webhook_copied": "Webhook 地址已复制",
+    "copy_failed": "复制失败，请手动选中复制"
   },
 
   "table": {

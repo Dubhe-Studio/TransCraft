@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -288,8 +289,14 @@ func (d *Deps) UpdateProject(ctx context.Context, c *app.RequestContext) {
 		handleDomainError(c, "保存项目配置", err)
 		return
 	}
-	followed, _ := d.Projects.IsFollowed(ctx, user.ID, proj.ID)
-	role, _ := d.Access.EffectiveProjectRole(ctx, user, proj.ID)
+	followed, fErr := d.Projects.IsFollowed(ctx, user.ID, proj.ID)
+	if fErr != nil {
+		log.Printf("[httpapi] 查询项目 %d 关注状态失败: %v", proj.ID, fErr)
+	}
+	role, rErr := d.Access.EffectiveProjectRole(ctx, user, proj.ID)
+	if rErr != nil {
+		log.Printf("[httpapi] 查询项目 %d 成员角色失败: %v", proj.ID, rErr)
+	}
 	c.JSON(consts.StatusOK, projectDetailView{
 		projectSummaryView: toProjectSummaryView(proj, followed),
 		FileMask:           proj.FileMask,
@@ -389,6 +396,17 @@ func validProjectRole(role string) bool {
 	return role == "owner" || role == "maintainer" || role == "translator"
 }
 
+func (d *Deps) isProjectOwnerOrSiteAdmin(ctx context.Context, user *model.User, projectID uint64) (bool, error) {
+	if d.Access.IsSiteAdmin(user) {
+		return true, nil
+	}
+	role, err := d.Projects.FindMemberRole(ctx, projectID, user.ID)
+	if err != nil {
+		return false, err
+	}
+	return role == "owner", nil
+}
+
 func (d *Deps) AddProjectMember(ctx context.Context, c *app.RequestContext) {
 	user, ok := currentUser(c)
 	if !ok {
@@ -416,6 +434,17 @@ func (d *Deps) AddProjectMember(ctx context.Context, c *app.RequestContext) {
 	if err := c.BindJSON(&body); err != nil || !validProjectRole(body.Role) || strings.TrimSpace(body.Username) == "" {
 		respondError(c, consts.StatusBadRequest, "用户名或项目角色取值不合法")
 		return
+	}
+	if body.Role == "owner" {
+		canOwner, oErr := d.isProjectOwnerOrSiteAdmin(ctx, user, projectID)
+		if oErr != nil {
+			handleDomainError(c, "校验项目所有者权限", oErr)
+			return
+		}
+		if !canOwner {
+			respondError(c, consts.StatusForbidden, "仅站点管理员或项目所有者可授予所有者角色")
+			return
+		}
 	}
 	items, err := d.Projects.AddMember(ctx, projectID, strings.TrimSpace(body.Username), body.Role)
 	if err != nil {
@@ -452,7 +481,29 @@ func (d *Deps) UpdateProjectMemberRole(ctx context.Context, c *app.RequestContex
 		respondError(c, consts.StatusBadRequest, "项目角色取值不合法")
 		return
 	}
-	if err := d.Projects.UpdateMemberRole(ctx, projectID, pathParam(c, "username"), body.Role); err != nil {
+	targetName := pathParam(c, "username")
+	targetUser, uErr := d.Users.FindByUsername(ctx, targetName)
+	if uErr != nil {
+		handleDomainError(c, "读取目标成员信息", uErr)
+		return
+	}
+	curTargetRole, rErr := d.Projects.FindMemberRole(ctx, projectID, targetUser.ID)
+	if rErr != nil {
+		handleDomainError(c, "读取成员原角色", rErr)
+		return
+	}
+	if body.Role == "owner" || curTargetRole == "owner" {
+		canOwner, oErr := d.isProjectOwnerOrSiteAdmin(ctx, user, projectID)
+		if oErr != nil {
+			handleDomainError(c, "校验项目所有者权限", oErr)
+			return
+		}
+		if !canOwner {
+			respondError(c, consts.StatusForbidden, "仅站点管理员或项目所有者可调整所有者角色")
+			return
+		}
+	}
+	if err := d.Projects.UpdateMemberRole(ctx, projectID, targetName, body.Role); err != nil {
 		handleDomainError(c, "更新项目成员角色", err)
 		return
 	}
@@ -479,7 +530,29 @@ func (d *Deps) RemoveProjectMember(ctx context.Context, c *app.RequestContext) {
 		respondError(c, consts.StatusForbidden, "没有管理成员权限")
 		return
 	}
-	if err := d.Projects.RemoveMember(ctx, projectID, pathParam(c, "username")); err != nil {
+	targetName := pathParam(c, "username")
+	targetUser, uErr := d.Users.FindByUsername(ctx, targetName)
+	if uErr != nil {
+		handleDomainError(c, "读取目标成员信息", uErr)
+		return
+	}
+	curTargetRole, rErr := d.Projects.FindMemberRole(ctx, projectID, targetUser.ID)
+	if rErr != nil {
+		handleDomainError(c, "读取成员原角色", rErr)
+		return
+	}
+	if curTargetRole == "owner" {
+		canOwner, oErr := d.isProjectOwnerOrSiteAdmin(ctx, user, projectID)
+		if oErr != nil {
+			handleDomainError(c, "校验项目所有者权限", oErr)
+			return
+		}
+		if !canOwner {
+			respondError(c, consts.StatusForbidden, "仅站点管理员或项目所有者可移除所有者")
+			return
+		}
+	}
+	if err := d.Projects.RemoveMember(ctx, projectID, targetName); err != nil {
 		handleDomainError(c, "移除项目成员", err)
 		return
 	}

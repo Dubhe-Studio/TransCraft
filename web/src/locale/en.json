@@ -238,6 +238,7 @@
     "language_add_failed": "Failed to add language",
     "tab_languages": "Languages",
     "tab_members": "Members",
+    "tab_vcs": "Version Control",
     "no_languages": "This part has no language files yet"
   },
 
@@ -591,6 +592,45 @@
     "oauth_missing_params": "Missing code or state parameter in callback URL. Please try again.",
     "oauth_success": "Signed in with GitHub",
     "back_to_login": "Back to Login"
+  },
+
+  "vcs": {
+    "load_failed": "Failed to load version control status",
+    "pull_now": "Pull from Repo",
+    "push_now": "Commit & Push ({count})",
+    "refresh": "Refresh",
+    "pull_success": "Pull complete: synced {entries} entries across {languages} languages",
+    "pull_failed": "Failed to pull from repository",
+    "push_success": "Push complete: updated {count} language files",
+    "push_pr_success": "Updated {count} files and synced the GitHub Pull Request",
+    "push_failed": "Failed to push to repository",
+    "last_error": "Latest Sync Error",
+    "sync_state": "Sync State",
+    "state_synced": "Synced",
+    "state_error": "Error",
+    "state_never": "Not Synced",
+    "pending_count": "Pending Strings",
+    "last_commit": "Latest Commit",
+    "last_synced_at": "Last Synced At",
+    "token_source": "Access Token Source",
+    "source_part": "Part Override Token",
+    "source_project": "Inherited Project Token",
+    "source_site": "Inherited Site Bot Token",
+    "source_none": "No Token Configured",
+    "pull_request": "GitHub Pull Request",
+    "token_override_title": "Part-Level GitHub Access Token Override",
+    "token_override_hint": "Overrides project or site bot tokens. Stored encrypted and never echoed back.",
+    "token_placeholder": "Enter GitHub Personal Access Token",
+    "token_required": "Please enter an access token",
+    "save_token": "Save Token",
+    "clear_token": "Clear Override",
+    "token_saved": "Access token saved",
+    "token_cleared": "Part token override cleared",
+    "token_save_failed": "Failed to save access token",
+    "webhook_title": "GitHub Push Webhook URL",
+    "copy_webhook": "Copy Webhook URL",
+    "webhook_copied": "Webhook URL copied",
+    "copy_failed": "Copy failed, please copy it manually"
   },
 
   "table": {

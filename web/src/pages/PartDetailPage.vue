@@ -28,6 +28,7 @@ import type {
 } from '../api/types'
 import LanguageProgress from '../components/LanguageProgress.vue'
 import PartEditModal from '../components/PartEditModal.vue'
+import PartVcsPanel from '../components/PartVcsPanel.vue'
 
 const { t } = useI18n()
 
@@ -339,6 +340,10 @@ async function confirmRemove(member: PartMember) {
                 </a-table-column>
               </template>
             </a-table>
+          </a-tab-pane>
+
+          <a-tab-pane key="vcs" :title="$t('part_detail.tab_vcs')">
+            <PartVcsPanel :part-id="part.id" :can-manage="canManage" @synced="load" />
           </a-tab-pane>
         </a-tabs>
 

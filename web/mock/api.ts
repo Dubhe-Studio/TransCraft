@@ -36,6 +36,8 @@ import type {
   PartInput,
   PartMember,
   PartProgress,
+  PartVcsStatus,
+  PartVcsSyncResult,
   ProjectDetail,
   ProjectGroup,
   ProjectMember,
@@ -594,6 +596,40 @@ function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
 // 需要登录的接口与真实后端一致地校验令牌
 function hasToken(req: IncomingMessage): boolean {
   return req.headers.authorization === `Bearer ${demoToken}`
+}
+
+// 模拟接口中按部件保存版本控制同步状态
+const mockPartVcsState = new Map<number, PartVcsStatus>()
+
+function getMockPartVcsStatus(part: Part): PartVcsStatus {
+  const existing = mockPartVcsState.get(part.id)
+  if (existing) {
+    return {
+      ...existing,
+      repoUrl: part.repoUrl,
+      branch: part.branch,
+      forkOwner: part.forkOwner,
+      forkBranch: part.forkBranch,
+    }
+  }
+  const initial: PartVcsStatus = {
+    partId: part.id,
+    repoUrl: part.repoUrl,
+    branch: part.branch,
+    forkOwner: part.forkOwner,
+    forkBranch: part.forkBranch,
+    lastSyncedCommit: 'a1b2c3d4e5f6',
+    lastSyncedAt: '2026-12-03T12:00:00Z',
+    lastSyncStatus: 'synced',
+    lastSyncError: '',
+    pullRequestUrl: part.forkOwner ? `https://github.com/Creators-of-Create/Create/pull/${part.id + 10}` : '',
+    pullRequestNumber: part.forkOwner ? part.id + 10 : 0,
+    pendingTranslations: 2,
+    hasToken: true,
+    tokenSource: 'site',
+  }
+  mockPartVcsState.set(part.id, initial)
+  return initial
 }
 
 // 返回 false 表示已响应 401，调用方直接结束
@@ -2152,6 +2188,106 @@ async function route(
       return
     }
     sendJson(res, 200, task)
+    return
+  }
+
+  const partVcsStatusMatch = /^\/api\/parts\/(\d+)\/vcs\/status$/.exec(path)
+  if (req.method === 'GET' && partVcsStatusMatch) {
+    if (!requireAuth(req, res)) return
+    const part = parts.find((p) => p.id === Number(partVcsStatusMatch[1]))
+    if (!part) {
+      sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    sendJson(res, 200, getMockPartVcsStatus(part))
+    return
+  }
+
+  const partVcsPullMatch = /^\/api\/parts\/(\d+)\/vcs\/pull$/.exec(path)
+  if (req.method === 'POST' && partVcsPullMatch) {
+    if (!requireAuth(req, res)) return
+    const part = parts.find((p) => p.id === Number(partVcsPullMatch[1]))
+    if (!part) {
+      sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(part)) {
+      sendJson(res, 403, { message: '没有版本控制权限' })
+      return
+    }
+    const st = getMockPartVcsStatus(part)
+    st.lastSyncedCommit = `pull${Date.now().toString(16).slice(-8)}`
+    st.lastSyncedAt = new Date().toISOString()
+    st.lastSyncStatus = 'synced'
+    st.lastSyncError = ''
+    const result: PartVcsSyncResult = {
+      commit: st.lastSyncedCommit,
+      languages: Object.keys(partLanguagePercents[part.id] ?? {}).length,
+      entries: (entries[part.id] ?? []).length,
+      importedStrings: 4,
+      pushedFiles: 0,
+      pullRequestUrl: st.pullRequestUrl,
+      pullRequestNumber: st.pullRequestNumber,
+      status: st,
+    }
+    sendJson(res, 200, result)
+    return
+  }
+
+  const partVcsPushMatch = /^\/api\/parts\/(\d+)\/vcs\/push$/.exec(path)
+  if (req.method === 'POST' && partVcsPushMatch) {
+    if (!requireAuth(req, res)) return
+    const part = parts.find((p) => p.id === Number(partVcsPushMatch[1]))
+    if (!part) {
+      sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(part)) {
+      sendJson(res, 403, { message: '没有版本控制权限' })
+      return
+    }
+    const st = getMockPartVcsStatus(part)
+    st.lastSyncedCommit = `push${Date.now().toString(16).slice(-8)}`
+    st.lastSyncedAt = new Date().toISOString()
+    st.lastSyncStatus = 'synced'
+    st.lastSyncError = ''
+    st.pendingTranslations = 0
+    const result: PartVcsSyncResult = {
+      commit: st.lastSyncedCommit,
+      languages: 1,
+      entries: (entries[part.id] ?? []).length,
+      importedStrings: 0,
+      pushedFiles: 1,
+      pullRequestUrl: st.pullRequestUrl,
+      pullRequestNumber: st.pullRequestNumber,
+      status: st,
+    }
+    sendJson(res, 200, result)
+    return
+  }
+
+  const partVcsTokenMatch = /^\/api\/parts\/(\d+)\/vcs\/token$/.exec(path)
+  if (req.method === 'PUT' && partVcsTokenMatch) {
+    if (!requireAuth(req, res)) return
+    const part = parts.find((p) => p.id === Number(partVcsTokenMatch[1]))
+    if (!part) {
+      sendJson(res, 404, { message: '部件不存在' })
+      return
+    }
+    if (!hasPartManageAccess(part)) {
+      sendJson(res, 403, { message: '没有版本控制权限' })
+      return
+    }
+    const body = await readBody(req)
+    const st = getMockPartVcsStatus(part)
+    if (body.clear) {
+      st.tokenSource = 'site'
+      st.hasToken = true
+    } else if (typeof body.token === 'string' && body.token.trim()) {
+      st.tokenSource = 'part'
+      st.hasToken = true
+    }
+    sendJson(res, 200, st)
     return
   }
 

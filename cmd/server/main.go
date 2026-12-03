@@ -17,6 +17,7 @@ import (
 	"transcraft/internal/secret"
 	"transcraft/internal/store"
 	"transcraft/internal/translation"
+	"transcraft/internal/vcs"
 )
 
 func main() {
@@ -59,6 +60,21 @@ func main() {
 	translationStore := store.NewTranslationStore(db)
 	accessChecker := access.NewChecker(projectStore, partStore)
 	translationEngine := translation.NewEngine(projectStore, partStore, translationStore, accessChecker)
+	partSyncer := vcs.NewPartSyncer(
+		projectStore,
+		partStore,
+		translationStore,
+		cipher,
+		redisClient,
+		vcs.NewCommandGitRunner(),
+		vcs.NewHTTPPullRequestHost(""),
+		vcs.SyncerOptions{
+			WorkspaceDir:    cfg.Git.WorkspaceDir,
+			AuthorName:      cfg.Git.AuthorName,
+			AuthorEmail:     cfg.Git.AuthorEmail,
+			SiteGitHubToken: cfg.Git.GitHubToken,
+		},
+	)
 	sessionStore := auth.NewRedisSessionStore(redisClient)
 	codeSender := auth.NewCodeSender(cfg.SMTP)
 	githubClient := auth.NewGitHubClient("", "")
@@ -73,6 +89,7 @@ func main() {
 		Projects:     projectStore,
 		Parts:        partStore,
 		Trans:        translationEngine,
+		VCS:          partSyncer,
 		Access:       accessChecker,
 		Auth:         authenticator,
 		PublicURL:    cfg.Server.PublicURL,

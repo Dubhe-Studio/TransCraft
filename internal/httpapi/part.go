@@ -11,6 +11,7 @@ import (
 	"transcraft/internal/language"
 	"transcraft/internal/model"
 	"transcraft/internal/slug"
+	"transcraft/internal/vcs"
 )
 
 type partView struct {
@@ -64,7 +65,7 @@ type partInputBody struct {
 	TemplatePath string `json:"templatePath"`
 }
 
-func validatePartInput(body *partInputBody) (string, bool) {
+func validatePartInput(body *partInputBody, allowLocalRepo bool) (string, bool) {
 	body.Slug = strings.TrimSpace(body.Slug)
 	body.Name = strings.TrimSpace(body.Name)
 	body.Namespace = strings.TrimSpace(body.Namespace)
@@ -86,10 +87,25 @@ func validatePartInput(body *partInputBody) (string, bool) {
 	if body.RepoURL == "" || len(body.RepoURL) > 512 {
 		return "仓库地址不能为空且不超过 512 个字符", false
 	}
+	if _, err := vcs.ValidateRepoURL(body.RepoURL, allowLocalRepo); err != nil {
+		return err.Error(), false
+	}
+	if _, err := vcs.ValidateBranchName(body.Branch); err != nil {
+		return err.Error(), false
+	}
+	if body.ForkBranch != "" {
+		if _, err := vcs.ValidateBranchName(body.ForkBranch); err != nil {
+			return err.Error(), false
+		}
+	}
 	if len(body.Branch) > 128 || len(body.ForkOwner) > 128 || len(body.ForkBranch) > 128 || len(body.FileMask) > 512 || len(body.TemplatePath) > 512 {
 		return "VCS 或路径字段超出允许长度", false
 	}
 	return "", true
+}
+
+func (d *Deps) allowLocalRepo() bool {
+	return d.VCS != nil && d.VCS.AllowLocalRepo()
 }
 
 func (d *Deps) CreatePart(ctx context.Context, c *app.RequestContext) {
@@ -107,7 +123,7 @@ func (d *Deps) CreatePart(ctx context.Context, c *app.RequestContext) {
 		respondError(c, consts.StatusBadRequest, "所属项目编号不能为空")
 		return
 	}
-	if msg, valid := validatePartInput(&body); !valid {
+	if msg, valid := validatePartInput(&body, d.allowLocalRepo()); !valid {
 		respondError(c, consts.StatusBadRequest, msg)
 		return
 	}
@@ -233,7 +249,7 @@ func (d *Deps) UpdatePart(ctx context.Context, c *app.RequestContext) {
 		respondError(c, consts.StatusBadRequest, "请求参数格式错误")
 		return
 	}
-	if msg, valid := validatePartInput(&body); !valid {
+	if msg, valid := validatePartInput(&body, d.allowLocalRepo()); !valid {
 		respondError(c, consts.StatusBadRequest, msg)
 		return
 	}
@@ -640,7 +656,7 @@ func (d *Deps) RemoveLanguageMember(ctx context.Context, c *app.RequestContext) 
 	c.Status(consts.StatusNoContent)
 }
 
-// PartLanguageProgress 仅在部件语言列表就绪时返回各语言基础结构（统计逻辑将在翻译引擎注入后切换）。
+// PartLanguageProgress 查询部件下全部已开启语言的进度统计列表。
 func (d *Deps) PartLanguageProgress(ctx context.Context, c *app.RequestContext) {
 	partID, err := strconv.ParseUint(c.Param("id"), 10, 64)
 	if err != nil || partID == 0 {

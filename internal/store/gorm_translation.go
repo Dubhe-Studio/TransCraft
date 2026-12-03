@@ -117,14 +117,61 @@ func (s *gormTranslationStore) CountDirtyTranslations(ctx context.Context, partI
 	return count, err
 }
 
-func (s *gormTranslationStore) ClearDirty(ctx context.Context, partID uint64, ids []uint64) error {
-	if len(ids) == 0 {
+func (s *gormTranslationStore) ClearDirty(ctx context.Context, partID uint64, targets []DirtyTranslationTarget) error {
+	if len(targets) == 0 {
 		return nil
 	}
-	return s.db.WithContext(ctx).
-		Model(&model.Translation{}).
-		Where("part_id = ? AND id IN ?", partID, ids).
-		Update("dirty", false).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, t := range targets {
+			if err := tx.Model(&model.Translation{}).
+				Where("part_id = ? AND id = ? AND target_text = ?", partID, t.ID, t.TargetText).
+				Update("dirty", false).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *gormTranslationStore) UpsertSyncedTranslations(ctx context.Context, partID uint64, langCode string, items []model.Translation) error {
+	if len(items) == 0 {
+		return nil
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existingRows []model.Translation
+		if err := tx.Where("part_id = ? AND language_code = ?", partID, langCode).Find(&existingRows).Error; err != nil {
+			return err
+		}
+		existingByKey := make(map[string]model.Translation, len(existingRows))
+		for _, row := range existingRows {
+			existingByKey[row.EntryKey] = row
+		}
+		for i := range items {
+			item := items[i]
+			if cur, exists := existingByKey[item.EntryKey]; exists {
+				if cur.Dirty {
+					continue
+				}
+				if err := tx.Model(&model.Translation{}).Where("id = ?", cur.ID).Updates(map[string]any{
+					"target_text":      item.TargetText,
+					"approved":         item.Approved,
+					"dirty":            false,
+					"updated_by":       item.UpdatedBy,
+					"updated_by_email": item.UpdatedByEmail,
+				}).Error; err != nil {
+					return err
+				}
+				continue
+			}
+			item.PartID = partID
+			item.LanguageCode = langCode
+			item.Dirty = false
+			if err := tx.Create(&item).Error; err != nil {
+				return translateError(err)
+			}
+		}
+		return nil
+	})
 }
 
 func (s *gormTranslationStore) UpsertTranslation(ctx context.Context, item *model.Translation) error {

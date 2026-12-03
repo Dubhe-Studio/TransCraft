@@ -161,6 +161,12 @@ type ProjectStore interface {
 	ManagedProjectIDs(ctx context.Context, userID uint64) (map[uint64]bool, error)
 }
 
+// DirtyTranslationTarget 描述推送前快照到的单个脏译文标识与原文，用于精准清除未并发变更的脏位。
+type DirtyTranslationTarget struct {
+	ID         uint64
+	TargetText string
+}
+
 // SourceEntryInput 描述写入源词条模板时的单条键与原文顺序。
 type SourceEntryInput struct {
 	Key  string
@@ -183,10 +189,12 @@ type TranslationStore interface {
 	ListDirtyTranslations(ctx context.Context, partID uint64) ([]model.Translation, error)
 	// CountDirtyTranslations 统计部件尚未推送至 Git 的译文条数。
 	CountDirtyTranslations(ctx context.Context, partID uint64) (int64, error)
-	// ClearDirty 清除指定译文记录的未推送标记。
-	ClearDirty(ctx context.Context, partID uint64, ids []uint64) error
+	// ClearDirty 仅在译文内容未在推送期间被二次修改时清除未推送标记。
+	ClearDirty(ctx context.Context, partID uint64, targets []DirtyTranslationTarget) error
 	// UpsertTranslation 插入或覆盖单条译文内容，并更新脏位与审校状态。
 	UpsertTranslation(ctx context.Context, item *model.Translation) error
+	// UpsertSyncedTranslations 在单事务内按语言批量合并仓库拉取译文，跳过所有本地存在未推送脏改动的条目。
+	UpsertSyncedTranslations(ctx context.Context, partID uint64, langCode string, items []model.Translation) error
 	// UpsertSyncedTranslation 仅在不存在本地未推送脏改动的条目时写入仓库同步译文。
 	UpsertSyncedTranslation(ctx context.Context, item *model.Translation) error
 	// ApproveTranslation 将非空译文标记为已批准。

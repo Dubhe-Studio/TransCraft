@@ -106,6 +106,12 @@ func TestPhase3TranslationSuggestionsImportAndProgress(t *testing.T) {
 		t.Fatalf("导入参考语言失败: status=%d body=%s", status, impRaw)
 	}
 
+	// 维护者为部件开启 zh_cn 语言
+	status, _ = doJSONRequest(t, srv, "POST", fmt.Sprintf("/api/parts/%d/languages", part.ID), owner.Token, map[string]string{"code": "zh_cn"})
+	if status != consts.StatusOK {
+		t.Fatalf("添加部件语言失败: %d", status)
+	}
+
 	// 译者保存 item.petal，并提交 item.wand 的建议
 	status, _ = doJSONRequest(t, srv, "PUT", fmt.Sprintf("/api/parts/%d/entries/item.petal?lang=zh_cn", part.ID), worker.Token, map[string]string{
 		"text": "神秘花瓣",

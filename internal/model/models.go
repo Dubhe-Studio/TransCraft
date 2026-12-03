@@ -126,7 +126,7 @@ type Project struct {
 	CreatedByUserID      uint64 `gorm:"index;not null"`
 	CreatedBy            string `gorm:"size:64;not null"`
 	LastContributionAt   *time.Time
-	GitHubTokenEncrypted string `gorm:"type:text;not null"`
+	GitHubTokenEncrypted string `gorm:"column:github_token_encrypted;type:text;not null"`
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
 }
@@ -174,7 +174,7 @@ type Part struct {
 	ForkBranch           string `gorm:"size:128;not null;default:''"`
 	FileMask             string `gorm:"size:512;not null;default:''"`
 	TemplatePath         string `gorm:"size:512;not null;default:''"`
-	GitHubTokenEncrypted string `gorm:"type:text;not null"`
+	GitHubTokenEncrypted string `gorm:"column:github_token_encrypted;type:text;not null"`
 	LastSyncedCommit     string `gorm:"size:64;not null;default:''"`
 	LastSyncedAt         *time.Time
 	LastSyncStatus       string `gorm:"size:32;not null;default:''"`

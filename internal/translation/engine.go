@@ -159,12 +159,45 @@ func (e *Engine) ListEntries(ctx context.Context, partID uint64, langCode, prima
 	return out, nil
 }
 
-func (e *Engine) SaveTranslation(ctx context.Context, actor *model.User, partID uint64, langCode, entryKey, text string) error {
+func (e *Engine) validateEntryKey(entryKey string) error {
+	if strings.TrimSpace(entryKey) == "" || len(entryKey) > 191 {
+		return &auth.InputError{Status: 400, Message: "词条键不能为空且长度不能超过 191 个字符"}
+	}
+	return nil
+}
+
+func (e *Engine) ensureLangAvailable(ctx context.Context, actor *model.User, part *model.Part, langCode string) error {
 	if !language.IsValid(langCode) {
 		return &auth.InputError{Status: 400, Message: "不支持的目标语言代码"}
 	}
+	existing, err := e.parts.ListLanguages(ctx, part.ID)
+	if err != nil {
+		return err
+	}
+	for _, code := range existing {
+		if code == langCode {
+			return nil
+		}
+	}
+	canManage, err := e.access.CanManagePart(ctx, actor, part)
+	if err != nil {
+		return err
+	}
+	if !canManage {
+		return &auth.InputError{Status: 403, Message: "目标语言尚未开启，请联系维护者先添加该语言"}
+	}
+	return e.parts.AddLanguage(ctx, part.ID, langCode)
+}
+
+func (e *Engine) SaveTranslation(ctx context.Context, actor *model.User, partID uint64, langCode, entryKey, text string) error {
+	if err := e.validateEntryKey(entryKey); err != nil {
+		return err
+	}
 	part, err := e.parts.FindByID(ctx, partID)
 	if err != nil {
+		return err
+	}
+	if err := e.ensureLangAvailable(ctx, actor, part, langCode); err != nil {
 		return err
 	}
 	exists, err := e.trans.HasActiveSourceEntry(ctx, partID, entryKey)
@@ -173,9 +206,6 @@ func (e *Engine) SaveTranslation(ctx context.Context, actor *model.User, partID 
 	}
 	if !exists {
 		return &auth.InputError{Status: 404, Message: "条目不存在"}
-	}
-	if err := e.parts.AddLanguage(ctx, partID, langCode); err != nil {
-		return err
 	}
 	// 保存译文时重置 Approved，交由校对或后续审批再次确认
 	err = e.trans.UpsertTranslation(ctx, &model.Translation{
@@ -195,6 +225,12 @@ func (e *Engine) SaveTranslation(ctx context.Context, actor *model.User, partID 
 }
 
 func (e *Engine) ApproveEntry(ctx context.Context, actor *model.User, partID uint64, langCode, entryKey string) error {
+	if !language.IsValid(langCode) {
+		return &auth.InputError{Status: 400, Message: "不支持的目标语言代码"}
+	}
+	if err := e.validateEntryKey(entryKey); err != nil {
+		return err
+	}
 	part, err := e.parts.FindByID(ctx, partID)
 	if err != nil {
 		return err
@@ -221,6 +257,12 @@ func (e *Engine) ApproveEntry(ctx context.Context, actor *model.User, partID uin
 }
 
 func (e *Engine) ListSuggestions(ctx context.Context, partID uint64, langCode, entryKey string) ([]SuggestionView, error) {
+	if !language.IsValid(langCode) {
+		return nil, &auth.InputError{Status: 400, Message: "不支持的目标语言代码"}
+	}
+	if err := e.validateEntryKey(entryKey); err != nil {
+		return nil, err
+	}
 	exists, err := e.trans.HasActiveSourceEntry(ctx, partID, entryKey)
 	if err != nil {
 		return nil, err
@@ -253,7 +295,14 @@ func (e *Engine) CreateSuggestion(ctx context.Context, actor *model.User, partID
 	if !language.IsValid(langCode) {
 		return nil, &auth.InputError{Status: 400, Message: "不支持的目标语言代码"}
 	}
-	if _, err := e.parts.FindByID(ctx, partID); err != nil {
+	if err := e.validateEntryKey(entryKey); err != nil {
+		return nil, err
+	}
+	part, err := e.parts.FindByID(ctx, partID)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.ensureLangAvailable(ctx, actor, part, langCode); err != nil {
 		return nil, err
 	}
 	exists, err := e.trans.HasActiveSourceEntry(ctx, partID, entryKey)
@@ -285,6 +334,12 @@ func (e *Engine) CreateSuggestion(ctx context.Context, actor *model.User, partID
 }
 
 func (e *Engine) AcceptSuggestion(ctx context.Context, actor *model.User, partID uint64, langCode, entryKey string, suggID uint64) error {
+	if !language.IsValid(langCode) {
+		return &auth.InputError{Status: 400, Message: "不支持的目标语言代码"}
+	}
+	if err := e.validateEntryKey(entryKey); err != nil {
+		return err
+	}
 	part, err := e.parts.FindByID(ctx, partID)
 	if err != nil {
 		return err
@@ -296,7 +351,7 @@ func (e *Engine) AcceptSuggestion(ctx context.Context, actor *model.User, partID
 	if !canApprove {
 		return &auth.InputError{Status: 403, Message: "没有采纳建议权限"}
 	}
-	if err := e.parts.AddLanguage(ctx, partID, langCode); err != nil {
+	if err := e.ensureLangAvailable(ctx, actor, part, langCode); err != nil {
 		return err
 	}
 	if err := e.trans.AcceptSuggestion(ctx, partID, langCode, entryKey, suggID, actor.Username, actor.Email); err != nil {
@@ -306,6 +361,9 @@ func (e *Engine) AcceptSuggestion(ctx context.Context, actor *model.User, partID
 }
 
 func (e *Engine) RejectSuggestion(ctx context.Context, actor *model.User, partID uint64, langCode, entryKey string, suggID uint64) error {
+	if !language.IsValid(langCode) {
+		return &auth.InputError{Status: 400, Message: "不支持的目标语言代码"}
+	}
 	part, err := e.parts.FindByID(ctx, partID)
 	if err != nil {
 		return err
@@ -324,7 +382,7 @@ func (e *Engine) RejectSuggestion(ctx context.Context, actor *model.User, partID
 	return e.trans.DeleteSuggestion(ctx, partID, langCode, entryKey, suggID)
 }
 
-// ImportFlatJSON 批量导入平铺译文映射；当部件尚无源词条且导入对象恰好是项目参考语言时自动初始化源词条。
+// ImportFlatJSON 批量导入平铺译文映射；当需要初始化或重刷参考语言源词条模板时校验部件管理权限。
 func (e *Engine) ImportFlatJSON(
 	ctx context.Context,
 	actor *model.User,
@@ -354,7 +412,7 @@ func (e *Engine) ImportFlatJSON(
 			return nil, &auth.InputError{Status: 403, Message: "覆盖已有译文需要批准或管理权限"}
 		}
 	}
-	if err := e.parts.AddLanguage(ctx, partID, langCode); err != nil {
+	if err := e.ensureLangAvailable(ctx, actor, part, langCode); err != nil {
 		return nil, err
 	}
 
@@ -362,12 +420,22 @@ func (e *Engine) ImportFlatJSON(
 	if err != nil {
 		return nil, err
 	}
-	// 当导入参考语言且尚无源词条（或管理权限显式覆盖导入参考语言）时，同步初始化/更新源词条模板
 	if langCode == proj.ReferenceLanguage && (len(sources) == 0 || overwrite) {
+		canManage, mErr := e.access.CanManagePart(ctx, actor, part)
+		if mErr != nil {
+			return nil, mErr
+		}
+		if !canManage {
+			return nil, &auth.InputError{Status: 403, Message: "初始化或覆盖源词条模板需要部件管理权限"}
+		}
 		srcInputs := make([]store.SourceEntryInput, 0, len(entries))
 		for _, k := range orderedKeys {
+			trimmedKey := strings.TrimSpace(k)
+			if trimmedKey == "" || len(trimmedKey) > 191 {
+				return nil, &auth.InputError{Status: 400, Message: "导入词条键不能为空且长度不超过 191 个字符"}
+			}
 			if val, ok := entries[k]; ok && val != "" {
-				srcInputs = append(srcInputs, store.SourceEntryInput{Key: k, Text: val})
+				srcInputs = append(srcInputs, store.SourceEntryInput{Key: trimmedKey, Text: val})
 			}
 		}
 		if len(srcInputs) > 0 {
@@ -377,7 +445,16 @@ func (e *Engine) ImportFlatJSON(
 		}
 	}
 
-	imported, skipped, err := e.trans.ImportTranslations(ctx, partID, langCode, entries, overwrite, actor.Username, actor.Email)
+	cleanedEntries := make(map[string]string, len(entries))
+	for k, v := range entries {
+		trimmedKey := strings.TrimSpace(k)
+		if trimmedKey == "" || len(trimmedKey) > 191 {
+			return nil, &auth.InputError{Status: 400, Message: "导入词条键不能为空且长度不超过 191 个字符"}
+		}
+		cleanedEntries[trimmedKey] = v
+	}
+
+	imported, skipped, err := e.trans.ImportTranslations(ctx, partID, langCode, cleanedEntries, overwrite, actor.Username, actor.Email)
 	if err != nil {
 		return nil, err
 	}

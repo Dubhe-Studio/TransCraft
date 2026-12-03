@@ -80,6 +80,14 @@ func TestTranslationEngineLifecycle(t *testing.T) {
 		t.Fatalf("导入参考语言失败: (%+v, %v)", res, err)
 	}
 
+	// 普通译者在尚未开启的目标语言上不得直接写入；管理员开启 zh_cn 后可正常翻译
+	if err := engine.SaveTranslation(ctx, translator, part.ID, "zh_cn", "item.ingot", "铜锭"); err == nil {
+		t.Fatal("普通译者向未开启语言保存译文应被拒绝")
+	}
+	if err := parts.AddLanguage(ctx, part.ID, "zh_cn"); err != nil {
+		t.Fatalf("开启 zh_cn 语言失败: %v", err)
+	}
+
 	// 普通译者保存中文译文 + 检查统计
 	if err := engine.SaveTranslation(ctx, translator, part.ID, "zh_cn", "item.ingot", "铜锭"); err != nil {
 		t.Fatalf("保存译文失败: %v", err)

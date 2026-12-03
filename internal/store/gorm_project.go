@@ -95,18 +95,23 @@ func deletePartsCascade(tx *gorm.DB, partIDs []uint64) error {
 	if len(partIDs) == 0 {
 		return nil
 	}
-	for _, table := range []string{"part_languages", "part_members", "language_members"} {
-		if err := tx.Table(table).Where("part_id IN ?", partIDs).Delete(nil).Error; err != nil {
-			return err
-		}
+	if err := tx.Where("part_id IN ?", partIDs).Delete(&model.PartLanguage{}).Error; err != nil {
+		return err
 	}
-	// 若后续阶段的词条、译文与建议表已迁移，同步清理关联行
-	for _, table := range []string{"source_entries", "translations", "translation_suggestions"} {
-		if tx.Migrator().HasTable(table) {
-			if err := tx.Table(table).Where("part_id IN ?", partIDs).Delete(nil).Error; err != nil {
-				return err
-			}
-		}
+	if err := tx.Where("part_id IN ?", partIDs).Delete(&model.PartMember{}).Error; err != nil {
+		return err
+	}
+	if err := tx.Where("part_id IN ?", partIDs).Delete(&model.LanguageMember{}).Error; err != nil {
+		return err
+	}
+	if err := tx.Where("part_id IN ?", partIDs).Delete(&model.SourceEntry{}).Error; err != nil {
+		return err
+	}
+	if err := tx.Where("part_id IN ?", partIDs).Delete(&model.Translation{}).Error; err != nil {
+		return err
+	}
+	if err := tx.Where("part_id IN ?", partIDs).Delete(&model.TranslationSuggestion{}).Error; err != nil {
+		return err
 	}
 	return tx.Where("id IN ?", partIDs).Delete(&model.Part{}).Error
 }
@@ -155,7 +160,7 @@ func (s *gormProjectStore) ListAll(ctx context.Context, sortBy string) ([]model.
 	case "creator":
 		q = q.Order("created_by ASC, name ASC, id ASC")
 	case "activity":
-		q = q.Order("(last_contribution_at IS NULL) ASC, last_contribution_at DESC, id DESC")
+		q = q.Order("CASE WHEN last_contribution_at IS NULL THEN 1 ELSE 0 END ASC, last_contribution_at DESC, id DESC")
 	default:
 		q = q.Order("name ASC, id ASC")
 	}
@@ -299,27 +304,54 @@ func (s *gormProjectStore) UpdateMemberRole(ctx context.Context, projectID uint6
 		if err := tx.Where("username = ?", username).First(&user).Error; err != nil {
 			return translateError(err)
 		}
+		var current model.ProjectMember
+		if err := tx.Where("project_id = ? AND user_id = ?", projectID, user.ID).First(&current).Error; err != nil {
+			return translateError(err)
+		}
+		if current.Role == "owner" && role != "owner" {
+			var ownerCount int64
+			if err := tx.Model(&model.ProjectMember{}).Where("project_id = ? AND role = ?", projectID, "owner").Count(&ownerCount).Error; err != nil {
+				return err
+			}
+			if ownerCount <= 1 {
+				return ErrLastOwner
+			}
+		}
 		res := tx.Model(&model.ProjectMember{}).
 			Where("project_id = ? AND user_id = ?", projectID, user.ID).
 			Update("role", role)
 		if res.Error != nil {
 			return translateError(res.Error)
 		}
-		if res.RowsAffected == 0 {
-			return ErrNotFound
-		}
 		return nil
 	})
 }
 
 func (s *gormProjectStore) RemoveMember(ctx context.Context, projectID uint64, username string) error {
-	var user model.User
-	if err := s.db.WithContext(ctx).Where("username = ?", username).First(&user).Error; err != nil {
-		return translateError(err)
-	}
-	return s.db.WithContext(ctx).
-		Where("project_id = ? AND user_id = ?", projectID, user.ID).
-		Delete(&model.ProjectMember{}).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var user model.User
+		if err := tx.Where("username = ?", username).First(&user).Error; err != nil {
+			return translateError(err)
+		}
+		var current model.ProjectMember
+		err := tx.Where("project_id = ? AND user_id = ?", projectID, user.ID).First(&current).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if current.Role == "owner" {
+			var ownerCount int64
+			if err := tx.Model(&model.ProjectMember{}).Where("project_id = ? AND role = ?", projectID, "owner").Count(&ownerCount).Error; err != nil {
+				return err
+			}
+			if ownerCount <= 1 {
+				return ErrLastOwner
+			}
+		}
+		return tx.Where("project_id = ? AND user_id = ?", projectID, user.ID).Delete(&model.ProjectMember{}).Error
+	})
 }
 
 func listProjectGroupsWithDB(ctx context.Context, db *gorm.DB, projectID uint64) ([]ProjectGroupRecord, error) {

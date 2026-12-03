@@ -15,6 +15,7 @@ import (
 	"transcraft/internal/auth"
 	"transcraft/internal/store"
 	"transcraft/internal/translation"
+	"transcraft/internal/vcs"
 )
 
 // Deps 聚合处理器运行所需的下游依赖。
@@ -26,6 +27,7 @@ type Deps struct {
 	Projects     store.ProjectStore
 	Parts        store.PartStore
 	Trans        *translation.Engine
+	VCS          *vcs.PartSyncer
 	Access       access.Checker
 	Auth         *auth.Authenticator
 	PublicURL    string
@@ -140,6 +142,15 @@ func NewServer(address string, deps *Deps) *server.Hertz {
 			authed.POST("/parts/:id/entries/:key/suggestions", deps.SaveEntrySuggestion)
 			authed.POST("/parts/:id/entries/:key/suggestions/:suggestionId/accept", deps.AcceptEntrySuggestion)
 			authed.DELETE("/parts/:id/entries/:key/suggestions/:suggestionId", deps.RejectEntrySuggestion)
+		}
+
+		if deps.VCS != nil && deps.Projects != nil && deps.Parts != nil && deps.Access != nil {
+			authed.GET("/parts/:id/vcs/status", deps.PartVcsStatus)
+			authed.POST("/parts/:id/vcs/pull", deps.PullPartVcs)
+			authed.POST("/parts/:id/vcs/push", deps.PushPartVcs)
+			authed.PUT("/parts/:id/vcs/token", deps.UpdatePartVcsToken)
+			authed.PUT("/projects/:id/vcs/token", deps.UpdateProjectVcsToken)
+			api.POST("/webhooks/git/:partId", deps.GitWebhook)
 		}
 	}
 

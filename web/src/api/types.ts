@@ -390,3 +390,36 @@ export interface GitHubOAuthCallbackResult {
   login: LoginResult
   redirectPath: string
 }
+
+/** 版本控制推送令牌的有效来源优先级 */
+export type VcsTokenSource = 'part' | 'project' | 'site' | 'none'
+
+/** 部件级 Git 仓库同步状态与拉取请求汇总 */
+export interface PartVcsStatus {
+  partId: number
+  repoUrl: string
+  branch: string
+  forkOwner: string
+  forkBranch: string
+  lastSyncedCommit: string
+  lastSyncedAt: string
+  lastSyncStatus: string
+  lastSyncError: string
+  pullRequestUrl: string
+  pullRequestNumber: number
+  pendingTranslations: number
+  hasToken: boolean
+  tokenSource: VcsTokenSource
+}
+
+/** 单次拉取或推送同步完成后的操作结果 */
+export interface PartVcsSyncResult {
+  commit: string
+  languages: number
+  entries: number
+  importedStrings: number
+  pushedFiles: number
+  pullRequestUrl: string
+  pullRequestNumber: number
+  status: PartVcsStatus
+}
