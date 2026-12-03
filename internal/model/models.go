@@ -245,6 +245,25 @@ type TranslationSuggestion struct {
 	CreatedAt    time.Time
 }
 
+// MigrationTask 记录 Weblate 在线迁移任务进度与各部件执行明细（绝不落盘 API 令牌）。
+type MigrationTask struct {
+	ID                  string     `gorm:"primaryKey;size:64"`
+	SourceURL           string     `gorm:"size:512;not null"`
+	Status              string     `gorm:"size:32;not null"`
+	TotalItems          int        `gorm:"not null;default:0"`
+	CompletedItems      int        `gorm:"not null;default:0"`
+	ImportedProjects    int        `gorm:"not null;default:0"`
+	ImportedParts       int        `gorm:"not null;default:0"`
+	ImportedStrings     int        `gorm:"not null;default:0"`
+	ImportedSuggestions int        `gorm:"not null;default:0"`
+	ImportedUsers       int        `gorm:"not null;default:0"`
+	ItemsJSON           string     `gorm:"type:text;not null"`
+	OptionsJSON         string     `gorm:"type:text;not null"`
+	StartedAt           time.Time  `gorm:"not null"`
+	FinishedAt          *time.Time
+	CreatedAt           time.Time
+}
+
 // AutoMigrate 执行核心基础实体的数据库表结构迁移。
 func AutoMigrate(db *gorm.DB) error {
 	return db.AutoMigrate(
@@ -266,5 +285,6 @@ func AutoMigrate(db *gorm.DB) error {
 		&SourceEntry{},
 		&Translation{},
 		&TranslationSuggestion{},
+		&MigrationTask{},
 	)
 }

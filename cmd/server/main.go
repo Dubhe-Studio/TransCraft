@@ -13,6 +13,7 @@ import (
 	"transcraft/internal/config"
 	"transcraft/internal/data"
 	"transcraft/internal/httpapi"
+	"transcraft/internal/migration"
 	"transcraft/internal/model"
 	"transcraft/internal/secret"
 	"transcraft/internal/store"
@@ -58,8 +59,17 @@ func main() {
 	projectStore := store.NewProjectStore(db)
 	partStore := store.NewPartStore(db)
 	translationStore := store.NewTranslationStore(db)
+	migrationTaskStore := store.NewMigrationTaskStore(db)
 	accessChecker := access.NewChecker(projectStore, partStore)
 	translationEngine := translation.NewEngine(projectStore, partStore, translationStore, accessChecker)
+	migrator := migration.NewMigrator(
+		migration.NewHTTPWeblateClient(),
+		userStore,
+		projectStore,
+		partStore,
+		translationStore,
+		migrationTaskStore,
+	)
 	partSyncer := vcs.NewPartSyncer(
 		projectStore,
 		partStore,
@@ -90,6 +100,7 @@ func main() {
 		Parts:        partStore,
 		Trans:        translationEngine,
 		VCS:          partSyncer,
+		Migrations:   migrator,
 		Access:       accessChecker,
 		Auth:         authenticator,
 		PublicURL:    cfg.Server.PublicURL,

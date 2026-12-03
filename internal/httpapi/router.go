@@ -13,6 +13,7 @@ import (
 
 	"transcraft/internal/access"
 	"transcraft/internal/auth"
+	"transcraft/internal/migration"
 	"transcraft/internal/store"
 	"transcraft/internal/translation"
 	"transcraft/internal/vcs"
@@ -28,6 +29,7 @@ type Deps struct {
 	Parts        store.PartStore
 	Trans        *translation.Engine
 	VCS          *vcs.PartSyncer
+	Migrations   *migration.Migrator
 	Access       access.Checker
 	Auth         *auth.Authenticator
 	PublicURL    string
@@ -89,6 +91,14 @@ func NewServer(address string, deps *Deps) *server.Hertz {
 			adminGroup.PUT("/site-links", deps.UpdateSiteLinks)
 			adminGroup.GET("/github-auth", deps.AdminGetGitHubAuth)
 			adminGroup.PUT("/github-auth", deps.AdminUpdateGitHubAuth)
+
+			if deps.Migrations != nil {
+				adminGroup.POST("/migrations/weblate/probe", deps.ProbeWeblateMigration)
+				adminGroup.GET("/migrations/weblate/latest", deps.LatestWeblateMigration)
+				adminGroup.POST("/migrations/weblate", deps.StartWeblateMigration)
+				adminGroup.GET("/migrations/weblate/:id", deps.GetWeblateMigration)
+				adminGroup.POST("/migrations/weblate/:id/retry", deps.RetryWeblateMigration)
+			}
 		}
 
 		if deps.Projects != nil && deps.Parts != nil && deps.Access != nil {

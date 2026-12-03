@@ -262,3 +262,15 @@ type PartStore interface {
 	// UpdateGitHubToken 更新部件级加密 GitHub 访问令牌。
 	UpdateGitHubToken(ctx context.Context, partID uint64, encryptedToken string) error
 }
+
+// MigrationTaskStore 定义 Weblate 迁移任务历史与进度的持久化契约。
+type MigrationTaskStore interface {
+	// Create 插入新的迁移任务记录。
+	Create(ctx context.Context, task *model.MigrationTask) error
+	// Save 保存迁移任务最新状态与明细进度。
+	Save(ctx context.Context, task *model.MigrationTask) error
+	// FindByID 按任务编号读取记录。
+	FindByID(ctx context.Context, id string) (*model.MigrationTask, error)
+	// Latest 返回最近一次提交的迁移任务；无历史记录时返回 nil, nil。
+	Latest(ctx context.Context) (*model.MigrationTask, error)
+}
