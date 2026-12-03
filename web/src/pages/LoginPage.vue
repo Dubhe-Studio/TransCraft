@@ -6,6 +6,7 @@ import { Message } from '@arco-design/web-vue'
 import { redirectTarget } from '../router/redirect'
 import { useAuthStore } from '../stores/auth'
 import AuthLocaleMenu from '../components/AuthLocaleMenu.vue'
+import GitHubLoginButton from '../components/GitHubLoginButton.vue'
 
 const { t } = useI18n()
 
@@ -57,6 +58,8 @@ async function submit() {
         </a-form-item>
         <a-button type="primary" long html-type="submit" :loading="loading">{{ $t('login.login') }}</a-button>
       </a-form>
+
+      <GitHubLoginButton />
 
       <div class="auth-card__footer">
         {{ $t('login.no_account') }}

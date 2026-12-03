@@ -7,6 +7,7 @@ import { register, registerConfig, sendEmailCode } from '../api/auth'
 import { redirectTarget } from '../router/redirect'
 import { useAuthStore } from '../stores/auth'
 import AuthLocaleMenu from '../components/AuthLocaleMenu.vue'
+import GitHubLoginButton from '../components/GitHubLoginButton.vue'
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const CODE_RESEND_SECONDS = 60
@@ -160,6 +161,8 @@ async function submit() {
         </a-form-item>
         <a-button type="primary" long html-type="submit" :loading="loading">{{ $t('register.submit') }}</a-button>
       </a-form>
+
+      <GitHubLoginButton />
 
       <div class="auth-card__footer">
         {{ $t('register.has_account') }}

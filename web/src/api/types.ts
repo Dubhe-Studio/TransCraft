@@ -327,3 +327,66 @@ export interface WeblateMigrationTask {
   finishedAt: string
   items: MigrationItemResult[]
 }
+
+/** GitHub 认证方式：仅 Client ID 时走设备授权流，补充 Client Secret 时走网页开放授权 */
+export type GitHubAuthMode = 'device_flow' | 'oauth'
+
+/** 登录与注册页读取的 GitHub 公开认证状态 */
+export interface GitHubPublicConfig {
+  enabled: boolean
+  mode: GitHubAuthMode
+  clientId: string
+}
+
+/** 管理后台使用的 GitHub 认证配置，绝不向下游返回明文 Client Secret */
+export interface GitHubAuthAdminConfig {
+  enabled: boolean
+  clientId: string
+  // 仅标识服务端是否已配置密钥，用于区分默认设备流与标准网页授权模式
+  hasClientSecret: boolean
+  mode: GitHubAuthMode
+  defaultClientId: string
+  callbackUrl: string
+}
+
+/** 管理员更新 GitHub 认证配置时的提交参数 */
+export interface GitHubAuthUpdateInput {
+  enabled: boolean
+  clientId: string
+  clientSecret?: string
+  // 显式清空已持久化密钥并回退至设备授权流时设为 true
+  clearClientSecret?: boolean
+}
+
+/** 启动 GitHub 设备授权流后下发给前端展示与轮询的凭证 */
+export interface GitHubDeviceStart {
+  deviceCode: string
+  userCode: string
+  verificationUri: string
+  // 设备码总有效期与建议最小轮询间隔，单位均为秒
+  expiresIn: number
+  interval: number
+}
+
+/** 设备授权轮询单次响应的状态枚举 */
+export type GitHubDevicePollStatus = 'pending' | 'slow_down' | 'authorized' | 'expired' | 'denied'
+
+/** 设备授权轮询接口返回，授权完成后附带站点登录会话结果 */
+export interface GitHubDevicePollResult {
+  status: GitHubDevicePollStatus
+  // 限流或续期场景下服务端建议的最新轮询间隔，单位为秒
+  interval?: number
+  login?: LoginResult
+}
+
+/** 发起网页开放授权时返回的 GitHub 跳转地址与一次性防伪 state */
+export interface GitHubOAuthAuthorizeResult {
+  authorizeUrl: string
+  state: string
+}
+
+/** 完成网页开放授权回调兑换后返回的会话信息与站内回跳路径 */
+export interface GitHubOAuthCallbackResult {
+  login: LoginResult
+  redirectPath: string
+}

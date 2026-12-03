@@ -20,6 +20,7 @@ import { formatDate } from '../format'
 import { useLocaleStore } from '@/i18n'
 import { useSiteStore } from '../stores/site'
 import WeblateMigrationPanel from '../components/WeblateMigrationPanel.vue'
+import GitHubAuthPanel from '../components/GitHubAuthPanel.vue'
 import type { AdminUser, InviteCode, SiteGroup, SiteGroupInput, SiteLinks, UserRole } from '../api/types'
 
 const { t } = useI18n()
@@ -395,6 +396,10 @@ async function refreshUsersAfterMigration() {
               <a-button type="primary" html-type="submit" :loading="linksSaving">{{ $t('admin.save_site_links') }}</a-button>
             </a-form-item>
           </a-form>
+        </a-tab-pane>
+
+        <a-tab-pane key="github-auth" :title="$t('admin.tab_github_auth')">
+          <GitHubAuthPanel />
         </a-tab-pane>
 
         <a-tab-pane key="migration" :title="$t('admin.tab_migration')">

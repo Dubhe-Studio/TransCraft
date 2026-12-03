@@ -13,6 +13,16 @@ import {
   validWeblateUrl,
   type LocalTranslationStore,
 } from './weblateMigration.ts'
+import {
+  completeMockOAuthCallback,
+  getGitHubAdminConfig,
+  getGitHubPublicConfig,
+  pollMockDeviceFlow,
+  requestOrigin,
+  startMockDeviceFlow,
+  startMockOAuthAuthorize,
+  updateGitHubAdminConfig,
+} from './githubAuth.ts'
 import type {
   AdminUser,
   ImportResult,
@@ -643,6 +653,56 @@ async function route(
   }
   if (req.method === 'GET' && path === '/api/site/links') {
     sendJson(res, 200, siteLinkConfig)
+    return
+  }
+  if (req.method === 'GET' && path === '/api/auth/github/config') {
+    sendJson(res, 200, getGitHubPublicConfig())
+    return
+  }
+  if (req.method === 'POST' && path === '/api/auth/github/device/start') {
+    const result = startMockDeviceFlow()
+    if (result.error || !result.data) {
+      sendJson(res, 400, { message: result.error ?? '无法启动 GitHub 设备登录' })
+      return
+    }
+    sendJson(res, 200, result.data)
+    return
+  }
+  if (req.method === 'POST' && path === '/api/auth/github/device/poll') {
+    const body = await readBody(req)
+    const deviceCode = typeof body.deviceCode === 'string' ? body.deviceCode.trim() : ''
+    if (!deviceCode) {
+      sendJson(res, 400, { message: '缺少设备授权码' })
+      return
+    }
+    const result = pollMockDeviceFlow(deviceCode, mockUsers, demoToken, (user) => {
+      sessionUser = user
+    })
+    sendJson(res, 200, result)
+    return
+  }
+  if (req.method === 'POST' && path === '/api/auth/github/oauth/authorize') {
+    const body = await readBody(req)
+    const result = startMockOAuthAuthorize(requestOrigin(req), body.redirect)
+    if (result.error || !result.data) {
+      sendJson(res, 400, { message: result.error ?? '无法发起 GitHub OAuth 登录' })
+      return
+    }
+    sendJson(res, 200, result.data)
+    return
+  }
+  if (req.method === 'POST' && path === '/api/auth/github/oauth/callback') {
+    const body = await readBody(req)
+    const code = typeof body.code === 'string' ? body.code : ''
+    const state = typeof body.state === 'string' ? body.state : ''
+    const result = completeMockOAuthCallback(code, state, mockUsers, demoToken, (user) => {
+      sessionUser = user
+    })
+    if (result.error || !result.data) {
+      sendJson(res, 400, { message: result.error ?? 'GitHub OAuth 授权失败' })
+      return
+    }
+    sendJson(res, 200, result.data)
     return
   }
 
@@ -1958,6 +2018,32 @@ async function route(
       support: body.support,
     }
     sendJson(res, 200, siteLinkConfig)
+    return
+  }
+
+  if (req.method === 'GET' && path === '/api/admin/github-auth') {
+    if (!requireAdmin(req, res)) return
+    sendJson(res, 200, getGitHubAdminConfig(requestOrigin(req)))
+    return
+  }
+
+  if (req.method === 'PUT' && path === '/api/admin/github-auth') {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    const result = updateGitHubAdminConfig(
+      {
+        enabled: Boolean(body.enabled),
+        clientId: typeof body.clientId === 'string' ? body.clientId : '',
+        clientSecret: typeof body.clientSecret === 'string' ? body.clientSecret : undefined,
+        clearClientSecret: Boolean(body.clearClientSecret),
+      },
+      requestOrigin(req),
+    )
+    if (result.error || !result.config) {
+      sendJson(res, 400, { message: result.error ?? '保存 GitHub 登录配置失败' })
+      return
+    }
+    sendJson(res, 200, result.config)
     return
   }
 
