@@ -10,6 +10,7 @@ import type {
   PartMember,
   PartRole,
   TranslationEntry,
+  TranslationSuggestion,
 } from './types'
 
 export function createPart(input: PartInput): Promise<Part> {
@@ -77,8 +78,19 @@ export function approveEntry(id: number, language: string, key: string): Promise
   return post<void>(`/parts/${id}/entries/${encodeURIComponent(key)}/approve?lang=${encodeURIComponent(language)}`)
 }
 
-// 建议与译文分开存放，提交后不改动译文本身
-// TODO: 建议的浏览与处理界面尚未实现，完成条件为有批准权限的成员能查看并采纳/驳回建议
-export function saveSuggestion(id: number, language: string, key: string, text: string): Promise<void> {
-  return post<void>(`/parts/${id}/entries/${encodeURIComponent(key)}/suggestions?lang=${encodeURIComponent(language)}`, { text })
+// 建议与译文分开存放，提交后交由有批准权限的成员采纳或驳回
+export function entrySuggestions(id: number, language: string, key: string): Promise<TranslationSuggestion[]> {
+  return get<TranslationSuggestion[]>(`/parts/${id}/entries/${encodeURIComponent(key)}/suggestions?lang=${encodeURIComponent(language)}`)
+}
+
+export function saveSuggestion(id: number, language: string, key: string, text: string): Promise<TranslationSuggestion> {
+  return post<TranslationSuggestion>(`/parts/${id}/entries/${encodeURIComponent(key)}/suggestions?lang=${encodeURIComponent(language)}`, { text })
+}
+
+export function acceptSuggestion(id: number, language: string, key: string, suggestionId: number): Promise<void> {
+  return post<void>(`/parts/${id}/entries/${encodeURIComponent(key)}/suggestions/${suggestionId}/accept?lang=${encodeURIComponent(language)}`)
+}
+
+export function rejectSuggestion(id: number, language: string, key: string, suggestionId: number): Promise<void> {
+  return del<void>(`/parts/${id}/entries/${encodeURIComponent(key)}/suggestions/${suggestionId}?lang=${encodeURIComponent(language)}`)
 }

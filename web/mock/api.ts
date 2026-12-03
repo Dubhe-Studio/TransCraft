@@ -25,6 +25,7 @@ import type {
   SiteGroup,
   SiteLinks,
   TranslationEntry,
+  TranslationSuggestion,
   UserProfile,
   UserPublicProfile,
 } from '../src/api/types.ts'
@@ -386,10 +387,29 @@ const entries: Record<number, MockEntry[]> = {
 // 编辑器保存的译文按 部件|语言|键 存放，覆盖条目初始译文
 const savedTargets: Record<string, string> = {}
 
-// 批准状态与建议计数同样按 部件|语言|键 存放
+// 批准状态与建议列表同样按 部件|语言|键 存放
 const savedApproved: Record<string, boolean> = {}
-// 建议按条目留存提交人、正文与时间，供后续浏览与处理界面读取
-const suggestionList: Record<string, { username: string; text: string; createdAt: string }[]> = {}
+let nextSuggestionId = 3
+const suggestionList: Record<string, TranslationSuggestion[]> = {
+  '10|zh_cn|block.create.belt': [
+    {
+      id: 1,
+      username: 'alice',
+      displayName: 'Alice',
+      text: '传送带',
+      createdAt: '2026-10-10T09:15:00.000Z',
+    },
+  ],
+  '10|zh_cn|block.create.gearbox': [
+    {
+      id: 2,
+      username: 'bob',
+      displayName: 'Bob',
+      text: '齿轮箱',
+      createdAt: '2026-10-10T10:30:00.000Z',
+    },
+  ],
+}
 
 // 项目 3 预置审校组并含当前演示用户，用于演示译者经用户组获得批准权限
 const projectGroupData: Record<number, ProjectGroup[]> = {
@@ -1094,6 +1114,7 @@ async function route(
       primary: savedTargets[`${partId}|${primaryLang}|${entry.key}`] ?? (primaryLang === 'zh_cn' ? entry.zhCn : ''),
       target: savedTargets[`${partId}|${lang}|${entry.key}`] ?? (lang === 'zh_cn' ? entry.zhCn : ''),
       approved: savedApproved[`${partId}|${lang}|${entry.key}`] ?? false,
+      suggestionCount: (suggestionList[`${partId}|${lang}|${entry.key}`] ?? []).length,
     }))
     sendJson(res, 200, result)
     return
@@ -1138,7 +1159,8 @@ async function route(
     const key = decodeURIComponent(approveMatch[2])
     const lang = queryParam(req, 'lang')
     const ownerPart = parts.find((p) => p.id === partId)
-    if (!ownerPart || !(entries[partId] ?? []).some((entry) => entry.key === key)) {
+    const entry = (entries[partId] ?? []).find((item) => item.key === key)
+    if (!ownerPart || !entry) {
       sendJson(res, 404, { message: '条目不存在' })
       return
     }
@@ -1151,19 +1173,36 @@ async function route(
       sendJson(res, 403, { message: '没有批准权限' })
       return
     }
+    const targetText = savedTargets[`${partId}|${lang}|${key}`] ?? (lang === 'zh_cn' ? entry.zhCn : '')
+    if (!targetText.trim()) {
+      sendJson(res, 400, { message: '译文为空，不能批准' })
+      return
+    }
     savedApproved[`${partId}|${lang}|${key}`] = true
     sendJson(res, 204, undefined)
     return
   }
 
   const suggestionMatch = /^\/api\/parts\/(\d+)\/entries\/([^/]+)\/suggestions$/.exec(path)
+  if (req.method === 'GET' && suggestionMatch) {
+    if (!requireAuth(req, res)) return
+    const partId = Number(suggestionMatch[1])
+    const key = decodeURIComponent(suggestionMatch[2])
+    const lang = queryParam(req, 'lang')
+    if (!(entries[partId] ?? []).some((entry) => entry.key === key)) {
+      sendJson(res, 404, { message: '条目不存在' })
+      return
+    }
+    sendJson(res, 200, suggestionList[`${partId}|${lang}|${key}`] ?? [])
+    return
+  }
   if (req.method === 'POST' && suggestionMatch) {
     if (!requireAuth(req, res)) return
     const partId = Number(suggestionMatch[1])
     const key = decodeURIComponent(suggestionMatch[2])
     const lang = queryParam(req, 'lang')
     const body = await readBody(req)
-    if (typeof body.text !== 'string' || !body.text) {
+    if (typeof body.text !== 'string' || !body.text.trim()) {
       sendJson(res, 400, { message: '缺少建议内容' })
       return
     }
@@ -1173,8 +1212,84 @@ async function route(
     }
     const storeKey = `${partId}|${lang}|${key}`
     const stored = suggestionList[storeKey] ?? []
-    stored.push({ username: sessionUser.username, text: body.text, createdAt: new Date().toISOString() })
+    const created: TranslationSuggestion = {
+      id: nextSuggestionId++,
+      username: sessionUser.username,
+      displayName: sessionUser.displayName,
+      text: body.text.trim(),
+      createdAt: new Date().toISOString(),
+    }
+    stored.push(created)
     suggestionList[storeKey] = stored
+    sendJson(res, 200, created)
+    return
+  }
+
+  const acceptSuggestionMatch = /^\/api\/parts\/(\d+)\/entries\/([^/]+)\/suggestions\/(\d+)\/accept$/.exec(path)
+  if (req.method === 'POST' && acceptSuggestionMatch) {
+    if (!requireAuth(req, res)) return
+    const partId = Number(acceptSuggestionMatch[1])
+    const key = decodeURIComponent(acceptSuggestionMatch[2])
+    const suggestionId = Number(acceptSuggestionMatch[3])
+    const lang = queryParam(req, 'lang')
+    const ownerPart = parts.find((p) => p.id === partId)
+    if (!ownerPart || !(entries[partId] ?? []).some((entry) => entry.key === key)) {
+      sendJson(res, 404, { message: '条目不存在' })
+      return
+    }
+    const myRole = (members[ownerPart.projectId] ?? []).find((m) => m.username === sessionUser.username)?.role
+    const inApproveGroup = (projectGroupData[ownerPart.projectId] ?? []).some(
+      (g) => g.permissions.includes('approve') && g.members.includes(sessionUser.username),
+    )
+    if (myRole !== 'owner' && myRole !== 'maintainer' && !inApproveGroup) {
+      sendJson(res, 403, { message: '没有批准权限' })
+      return
+    }
+    const storeKey = `${partId}|${lang}|${key}`
+    const stored = suggestionList[storeKey] ?? []
+    const item = stored.find((s) => s.id === suggestionId)
+    if (!item) {
+      sendJson(res, 404, { message: '建议不存在' })
+      return
+    }
+    savedTargets[storeKey] = item.text
+    savedApproved[storeKey] = true
+    suggestionList[storeKey] = stored.filter((s) => s.id !== suggestionId)
+    const ownerProject = projects.find((p) => p.id === ownerPart.projectId)
+    if (ownerProject) {
+      ownerProject.lastContributionAt = new Date().toISOString()
+    }
+    sendJson(res, 204, undefined)
+    return
+  }
+
+  const rejectSuggestionMatch = /^\/api\/parts\/(\d+)\/entries\/([^/]+)\/suggestions\/(\d+)$/.exec(path)
+  if (req.method === 'DELETE' && rejectSuggestionMatch) {
+    if (!requireAuth(req, res)) return
+    const partId = Number(rejectSuggestionMatch[1])
+    const key = decodeURIComponent(rejectSuggestionMatch[2])
+    const suggestionId = Number(rejectSuggestionMatch[3])
+    const lang = queryParam(req, 'lang')
+    const ownerPart = parts.find((p) => p.id === partId)
+    if (!ownerPart || !(entries[partId] ?? []).some((entry) => entry.key === key)) {
+      sendJson(res, 404, { message: '条目不存在' })
+      return
+    }
+    const myRole = (members[ownerPart.projectId] ?? []).find((m) => m.username === sessionUser.username)?.role
+    const inApproveGroup = (projectGroupData[ownerPart.projectId] ?? []).some(
+      (g) => g.permissions.includes('approve') && g.members.includes(sessionUser.username),
+    )
+    if (myRole !== 'owner' && myRole !== 'maintainer' && !inApproveGroup) {
+      sendJson(res, 403, { message: '没有批准权限' })
+      return
+    }
+    const storeKey = `${partId}|${lang}|${key}`
+    const stored = suggestionList[storeKey] ?? []
+    if (!stored.some((s) => s.id === suggestionId)) {
+      sendJson(res, 404, { message: '建议不存在' })
+      return
+    }
+    suggestionList[storeKey] = stored.filter((s) => s.id !== suggestionId)
     sendJson(res, 204, undefined)
     return
   }
