@@ -213,6 +213,12 @@ export interface ProfileInput {
   secondaryLanguages: string[]
 }
 
+export interface UserOption {
+  username: string
+  displayName: string
+  avatarUrl: string
+}
+
 export interface AdminUser extends UserProfile {
   email: string
   createdAt: string

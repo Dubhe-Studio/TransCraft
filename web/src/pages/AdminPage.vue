@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Message } from '@arco-design/web-vue'
 import {
+  adminRegisterConfig,
   adminUsers,
   createInvite,
   createSiteGroup,
@@ -10,20 +11,26 @@ import {
   deleteSiteGroup,
   invites,
   siteGroups,
+  updateRegisterConfig,
   updateSiteGroup,
   updateUserRole,
 } from '../api/admin'
 import { siteLinks, updateSiteLinks } from '../api/site'
 import { formatDate } from '../format'
 import { useLocaleStore } from '@/i18n'
+import { useSiteStore } from '../stores/site'
 import type { AdminUser, InviteCode, SiteGroup, SiteGroupInput, SiteLinks, UserRole } from '../api/types'
 
 const { t } = useI18n()
 
 const localeStore = useLocaleStore()
+const site = useSiteStore()
 
 const userList = ref<AdminUser[]>([])
+const userKeyword = ref('')
 const inviteList = ref<InviteCode[]>([])
+const inviteRequired = ref(false)
+const inviteConfigSaving = ref(false)
 const groupList = ref<SiteGroup[]>([])
 const linksForm = reactive<SiteLinks>({ contact: '', docs: '', contribute: '', support: '' })
 
@@ -31,6 +38,30 @@ const loading = ref(true)
 const loadError = ref('')
 const inviteCreating = ref(false)
 const linksSaving = ref(false)
+
+const filteredUsers = computed(() => {
+  const q = userKeyword.value.trim().toLowerCase()
+  if (!q) return userList.value
+  return userList.value.filter(
+    (u) =>
+      u.username.toLowerCase().includes(q)
+      || u.displayName.toLowerCase().includes(q)
+      || u.email.toLowerCase().includes(q),
+  )
+})
+
+const groupMemberOptions = computed(() => {
+  const map = new Map<string, string>()
+  for (const u of userList.value) {
+    map.set(u.username, `${u.displayName} (@${u.username})`)
+  }
+  for (const username of groupForm.members) {
+    if (!map.has(username)) {
+      map.set(username, username)
+    }
+  }
+  return [...map.entries()].map(([value, label]) => ({ label, value }))
+})
 
 function roleLabel(role: UserRole): string {
   return t(`admin.role.${role}`)
@@ -40,9 +71,16 @@ async function load() {
   loading.value = true
   loadError.value = ''
   try {
-    const [users, codes, groups, links] = await Promise.all([adminUsers(), invites(), siteGroups(), siteLinks()])
+    const [users, codes, regConfig, groups, links] = await Promise.all([
+      adminUsers(),
+      invites(),
+      adminRegisterConfig(),
+      siteGroups(),
+      siteLinks(),
+    ])
     userList.value = users
     inviteList.value = codes
+    inviteRequired.value = regConfig.inviteRequired
     groupList.value = groups
     linksForm.contact = links.contact
     linksForm.docs = links.docs
@@ -57,6 +95,34 @@ async function load() {
 }
 
 onMounted(load)
+
+async function toggleInviteRequired(value: string | number | boolean) {
+  const next = Boolean(value)
+  const prev = inviteRequired.value
+  inviteRequired.value = next
+  inviteConfigSaving.value = true
+  try {
+    const saved = await updateRegisterConfig({ inviteRequired: next })
+    inviteRequired.value = saved.inviteRequired
+    Message.success(saved.inviteRequired ? t('admin.invite_required_on') : t('admin.invite_required_off'))
+  } catch (error) {
+    inviteRequired.value = prev
+    console.error('更新注册配置失败:', error)
+    Message.error(error instanceof Error ? error.message : t('admin.save_failed'))
+  } finally {
+    inviteConfigSaving.value = false
+  }
+}
+
+async function copyInvite(code: string) {
+  try {
+    await navigator.clipboard.writeText(code)
+    Message.success(t('admin.invite_copied', { code }))
+  } catch (error) {
+    console.error('复制邀请码失败:', error)
+    Message.error(t('admin.copy_failed'))
+  }
+}
 
 async function changeRole(user: AdminUser, role: UserRole) {
   try {
@@ -98,7 +164,8 @@ async function revokeInvite(invite: InviteCode) {
 async function saveLinks() {
   linksSaving.value = true
   try {
-    await updateSiteLinks({ ...linksForm })
+    const saved = await updateSiteLinks({ ...linksForm })
+    site.setLinks(saved)
     Message.success(t('admin.links_saved'))
   } catch (error) {
     console.error('保存站点链接失败:', error)
@@ -177,7 +244,15 @@ async function confirmDeleteGroup(group: SiteGroup) {
 
       <a-tabs v-else default-active-key="users">
         <a-tab-pane key="users" :title="$t('admin.tab_users')">
-          <a-table :data="userList" :pagination="false">
+          <div class="admin__tab-actions">
+            <a-input-search
+              v-model="userKeyword"
+              :placeholder="$t('admin.user_search_placeholder')"
+              allow-clear
+              class="admin__search"
+            />
+          </div>
+          <a-table :data="filteredUsers" :pagination="{ pageSize: 20, hideOnSinglePage: true }">
             <template #columns>
               <a-table-column :title="$t('admin.col_username')" data-index="username" />
               <a-table-column :title="$t('admin.col_display_name')" data-index="displayName" />
@@ -205,13 +280,21 @@ async function confirmDeleteGroup(group: SiteGroup) {
         </a-tab-pane>
 
         <a-tab-pane key="invites" :title="$t('admin.tab_invites')">
-          <div class="admin__tab-actions">
+          <div class="admin__invite-bar">
+            <a-space>
+              <a-switch
+                :model-value="inviteRequired"
+                :loading="inviteConfigSaving"
+                @change="toggleInviteRequired"
+              />
+              <span>{{ $t('admin.require_invite_label') }}</span>
+            </a-space>
             <a-button type="primary" :loading="inviteCreating" @click="generateInvite">
               <template #icon><icon-plus /></template>
               {{ $t('admin.generate_invite') }}
             </a-button>
           </div>
-          <a-table :data="inviteList" :pagination="false">
+          <a-table :data="inviteList" :pagination="{ pageSize: 20, hideOnSinglePage: true }">
             <template #columns>
               <a-table-column :title="$t('admin.invite_code')" data-index="code" />
               <a-table-column :title="$t('admin.col_created_at')" :width="120">
@@ -227,14 +310,20 @@ async function confirmDeleteGroup(group: SiteGroup) {
                   <a-tag v-else color="green">{{ $t('admin.invite_unused') }}</a-tag>
                 </template>
               </a-table-column>
-              <a-table-column :title="$t('admin.col_action')" :width="120">
+              <a-table-column :title="$t('admin.col_action')" :width="160">
                 <template #cell="{ record }">
-                  <a-popconfirm
-                    :content="$t('admin.invite_revoke_confirm')"
-                    @ok="revokeInvite(record as InviteCode)"
-                  >
-                    <a-button type="text" status="danger" size="small">{{ $t('admin.revoke') }}</a-button>
-                  </a-popconfirm>
+                  <a-space v-if="!(record as InviteCode).usedBy">
+                    <a-button type="text" size="small" @click="copyInvite((record as InviteCode).code)">
+                      {{ $t('admin.copy') }}
+                    </a-button>
+                    <a-popconfirm
+                      :content="$t('admin.invite_revoke_confirm')"
+                      @ok="revokeInvite(record as InviteCode)"
+                    >
+                      <a-button type="text" status="danger" size="small">{{ $t('admin.revoke') }}</a-button>
+                    </a-popconfirm>
+                  </a-space>
+                  <a-typography-text v-else type="secondary">—</a-typography-text>
                 </template>
               </a-table-column>
             </template>
@@ -314,8 +403,9 @@ async function confirmDeleteGroup(group: SiteGroup) {
           <a-select
             v-model="groupForm.members"
             multiple
-            allow-create
-            :placeholder="$t('admin.group_members_placeholder')"
+            allow-search
+            :options="groupMemberOptions"
+            :placeholder="$t('admin.select_members_placeholder')"
           />
         </a-form-item>
       </a-form>
@@ -333,6 +423,19 @@ async function confirmDeleteGroup(group: SiteGroup) {
     display: flex;
     justify-content: flex-end;
     margin-bottom: 12px;
+  }
+
+  &__invite-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+
+  &__search {
+    width: 260px;
   }
 
   &__links {

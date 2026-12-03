@@ -27,6 +27,7 @@ import type {
   SiteLinks,
   TranslationEntry,
   TranslationSuggestion,
+  UserOption,
   UserProfile,
   UserPublicProfile,
 } from '../src/api/types.ts'
@@ -529,6 +530,8 @@ const inviteList: InviteCode[] = [
   { code: 'BETA-TESTER', createdAt: '2026-09-15T16:00:00+08:00', usedBy: 'alice' },
 ]
 
+let inviteRequired = false
+
 // support 为空串，演示"更多"菜单对未配置项的隐藏
 let siteLinkConfig: SiteLinks = {
   contact: 'mailto:admin@transcraft.example.com',
@@ -587,7 +590,7 @@ function requireAdmin(req: IncomingMessage, res: ServerResponse): boolean {
   if (!requireAuth(req, res)) {
     return false
   }
-  if (sessionUser.role !== 'admin') {
+  if (sessionUser.role !== 'admin' && sessionUser.role !== 'owner') {
     req.resume()
     sendJson(res, 403, { message: '需要管理员权限' })
     return false
@@ -620,7 +623,7 @@ async function route(
 
   // 公开接口无需令牌；需要登录的接口在各自分支内校验
   if (req.method === 'GET' && path === '/api/auth/register-config') {
-    sendJson(res, 200, { inviteRequired: false })
+    sendJson(res, 200, { inviteRequired })
     return
   }
   if (req.method === 'GET' && path === '/api/languages') {
@@ -654,6 +657,15 @@ async function route(
     ) {
       sendJson(res, 400, { message: '请完整填写注册信息' })
       return
+    }
+    if (inviteRequired) {
+      const code = typeof body.inviteCode === 'string' ? body.inviteCode.trim() : ''
+      const foundInvite = inviteList.find((item) => item.code === code)
+      if (!foundInvite || foundInvite.usedBy) {
+        sendJson(res, 400, { message: '邀请码无效或已被使用' })
+        return
+      }
+      foundInvite.usedBy = body.username
     }
     sessionUser = { ...demoUser, username: body.username, displayName: body.username, role: 'user' }
     const result: LoginResult = { token: demoToken, user: sessionUser }
@@ -703,6 +715,20 @@ async function route(
       return
     }
     sendJson(res, 204, undefined)
+    return
+  }
+
+  if (req.method === 'GET' && path === '/api/users') {
+    if (!requireAuth(req, res)) return
+    const q = queryParam(req, 'q').trim().toLowerCase()
+    const list: UserOption[] = mockUsers
+      .filter((u) => !q || u.username.toLowerCase().includes(q) || u.displayName.toLowerCase().includes(q))
+      .map((u) => ({
+        username: u.username,
+        displayName: u.displayName,
+        avatarUrl: u.avatarUrl,
+      }))
+    sendJson(res, 200, list)
     return
   }
 
@@ -1009,17 +1035,39 @@ async function route(
     }
     const role = body.role === 'owner' || body.role === 'maintainer' ? body.role : 'translator'
     const list = members[projectId] ?? []
+    if (list.some((m) => m.username === user.username)) {
+      sendJson(res, 409, { message: '该用户已是项目成员' })
+      return
+    }
     list.push({ username: user.username, displayName: user.displayName, avatarUrl: user.avatarUrl, role })
     members[projectId] = list
     sendJson(res, 200, list)
     return
   }
 
-  const removeMemberMatch = /^\/api\/projects\/(\d+)\/members\/([^/]+)$/.exec(path)
-  if (req.method === 'DELETE' && removeMemberMatch) {
+  const projectMemberMatch = /^\/api\/projects\/(\d+)\/members\/([^/]+)$/.exec(path)
+  if (req.method === 'PUT' && projectMemberMatch) {
     if (!requireAuth(req, res)) return
-    const projectId = Number(removeMemberMatch[1])
-    const name = decodeURIComponent(removeMemberMatch[2])
+    const projectId = Number(projectMemberMatch[1])
+    const name = decodeURIComponent(projectMemberMatch[2])
+    const body = await readBody(req)
+    if (body.role !== 'owner' && body.role !== 'maintainer' && body.role !== 'translator') {
+      sendJson(res, 400, { message: '项目成员角色不合法' })
+      return
+    }
+    const member = (members[projectId] ?? []).find((m) => m.username === name)
+    if (!member) {
+      sendJson(res, 404, { message: '成员不存在' })
+      return
+    }
+    member.role = body.role
+    sendJson(res, 204, undefined)
+    return
+  }
+  if (req.method === 'DELETE' && projectMemberMatch) {
+    if (!requireAuth(req, res)) return
+    const projectId = Number(projectMemberMatch[1])
+    const name = decodeURIComponent(projectMemberMatch[2])
     members[projectId] = (members[projectId] ?? []).filter((m) => m.username !== name)
     sendJson(res, 204, undefined)
     return
@@ -1274,15 +1322,33 @@ async function route(
     return
   }
 
-  const removePartMemberMatch = /^\/api\/parts\/(\d+)\/members\/([^/]+)$/.exec(path)
-  if (req.method === 'DELETE' && removePartMemberMatch) {
+  const partMemberItemMatch = /^\/api\/parts\/(\d+)\/members\/([^/]+)$/.exec(path)
+  if (req.method === 'PUT' && partMemberItemMatch) {
     if (!requireAuth(req, res)) return
-    const partId = Number(removePartMemberMatch[1])
+    const partId = Number(partMemberItemMatch[1])
+    const name = decodeURIComponent(partMemberItemMatch[2])
+    const body = await readBody(req)
+    if (body.role !== 'maintainer' && body.role !== 'translator') {
+      sendJson(res, 400, { message: '部件成员角色只能是 maintainer 或 translator' })
+      return
+    }
+    const member = (partMembers[partId] ?? []).find((m) => m.username === name)
+    if (!member) {
+      sendJson(res, 404, { message: '部件成员不存在' })
+      return
+    }
+    member.role = body.role
+    sendJson(res, 204, undefined)
+    return
+  }
+  if (req.method === 'DELETE' && partMemberItemMatch) {
+    if (!requireAuth(req, res)) return
+    const partId = Number(partMemberItemMatch[1])
     if (!parts.some((p) => p.id === partId)) {
       sendJson(res, 404, { message: '部件不存在' })
       return
     }
-    const name = decodeURIComponent(removePartMemberMatch[2])
+    const name = decodeURIComponent(partMemberItemMatch[2])
     partMembers[partId] = (partMembers[partId] ?? []).filter((m) => m.username !== name)
     sendJson(res, 204, undefined)
     return
@@ -1328,16 +1394,35 @@ async function route(
     return
   }
 
-  const removeLangMemberMatch = /^\/api\/parts\/(\d+)\/languages\/([a-z_]+)\/members\/([^/]+)$/.exec(path)
-  if (req.method === 'DELETE' && removeLangMemberMatch) {
+  const langMemberItemMatch = /^\/api\/parts\/(\d+)\/languages\/([a-z_]+)\/members\/([^/]+)$/.exec(path)
+  if (req.method === 'PUT' && langMemberItemMatch) {
     if (!requireAuth(req, res)) return
-    const partId = Number(removeLangMemberMatch[1])
+    const partId = Number(langMemberItemMatch[1])
+    const slotKey = `${partId}|${langMemberItemMatch[2]}`
+    const name = decodeURIComponent(langMemberItemMatch[3])
+    const body = await readBody(req)
+    if (body.role !== 'proofreader' && body.role !== 'translator') {
+      sendJson(res, 400, { message: '语言成员角色只能是 proofreader 或 translator' })
+      return
+    }
+    const member = (languageMembers[slotKey] ?? []).find((m) => m.username === name)
+    if (!member) {
+      sendJson(res, 404, { message: '语言成员不存在' })
+      return
+    }
+    member.role = body.role
+    sendJson(res, 204, undefined)
+    return
+  }
+  if (req.method === 'DELETE' && langMemberItemMatch) {
+    if (!requireAuth(req, res)) return
+    const partId = Number(langMemberItemMatch[1])
     if (!parts.some((p) => p.id === partId)) {
       sendJson(res, 404, { message: '部件不存在' })
       return
     }
-    const slotKey = `${removeLangMemberMatch[1]}|${removeLangMemberMatch[2]}`
-    const name = decodeURIComponent(removeLangMemberMatch[3])
+    const slotKey = `${langMemberItemMatch[1]}|${langMemberItemMatch[2]}`
+    const name = decodeURIComponent(langMemberItemMatch[3])
     languageMembers[slotKey] = (languageMembers[slotKey] ?? []).filter((m) => m.username !== name)
     sendJson(res, 204, undefined)
     return
@@ -1647,6 +1732,23 @@ async function route(
       sessionUser = { ...sessionUser, role: body.role }
     }
     sendJson(res, 204, undefined)
+    return
+  }
+
+  if (req.method === 'GET' && path === '/api/admin/register-config') {
+    if (!requireAdmin(req, res)) return
+    sendJson(res, 200, { inviteRequired })
+    return
+  }
+  if (req.method === 'PUT' && path === '/api/admin/register-config') {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    if (typeof body.inviteRequired !== 'boolean') {
+      sendJson(res, 400, { message: '配置格式错误' })
+      return
+    }
+    inviteRequired = body.inviteRequired
+    sendJson(res, 200, { inviteRequired })
     return
   }
 

@@ -71,6 +71,10 @@ export function addMember(id: number, username: string, role: ProjectRole): Prom
   return post<ProjectMember[]>(`/projects/${id}/members`, { username, role })
 }
 
+export function updateMemberRole(id: number, username: string, role: ProjectRole): Promise<void> {
+  return put<void>(`/projects/${id}/members/${encodeURIComponent(username)}`, { role })
+}
+
 export function removeMember(id: number, username: string): Promise<void> {
   return del<void>(`/projects/${id}/members/${encodeURIComponent(username)}`)
 }

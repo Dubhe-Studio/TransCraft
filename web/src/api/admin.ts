@@ -1,5 +1,5 @@
 import { del, get, post, put } from './client'
-import type { AdminUser, InviteCode, SiteGroup, SiteGroupInput, UserRole } from './types'
+import type { AdminUser, InviteCode, RegisterConfig, SiteGroup, SiteGroupInput, UserRole } from './types'
 
 export function adminUsers(): Promise<AdminUser[]> {
   return get<AdminUser[]>('/admin/users')
@@ -7,6 +7,14 @@ export function adminUsers(): Promise<AdminUser[]> {
 
 export function updateUserRole(username: string, role: UserRole): Promise<void> {
   return put<void>(`/admin/users/${encodeURIComponent(username)}/role`, { role })
+}
+
+export function adminRegisterConfig(): Promise<RegisterConfig> {
+  return get<RegisterConfig>('/admin/register-config')
+}
+
+export function updateRegisterConfig(config: RegisterConfig): Promise<RegisterConfig> {
+  return put<RegisterConfig>('/admin/register-config', config)
 }
 
 export function invites(): Promise<InviteCode[]> {

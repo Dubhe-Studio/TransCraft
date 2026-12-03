@@ -13,8 +13,10 @@ import {
   projectProgress,
   removeMember,
   unfollowProject,
+  updateMemberRole,
   updateProject,
 } from '../api/project'
+import { useUserPicker } from '../composables/useUserPicker'
 import { toLangSegment } from '../langSegment'
 import { useSiteStore } from '../stores/site'
 import { supportedLanguages } from '../api/language'
@@ -132,6 +134,44 @@ watch(() => route.params.slug, () => {
 const addVisible = ref(false)
 const addForm = reactive<{ username: string; role: ProjectRole }>({ username: '', role: 'translator' })
 const addSubmitting = ref(false)
+const {
+  searching: userSearching,
+  options: availableMemberOptions,
+  loadCandidates: loadUserCandidates,
+} = useUserPicker(memberList)
+
+const groupMemberOptions = computed(() => {
+  const map = new Map<string, string>()
+  for (const m of memberList.value) {
+    map.set(m.username, `${m.displayName} (@${m.username})`)
+  }
+  for (const username of groupForm.members) {
+    if (!map.has(username)) {
+      map.set(username, username)
+    }
+  }
+  return [...map.entries()].map(([value, label]) => ({ label, value }))
+})
+
+function openAddMemberModal() {
+  addForm.username = ''
+  addForm.role = 'translator'
+  addVisible.value = true
+  void loadUserCandidates()
+}
+
+async function changeMemberRole(member: ProjectMember, role: ProjectRole) {
+  const previous = member.role
+  member.role = role
+  try {
+    await updateMemberRole(projectId.value, member.username, role)
+    Message.success(t('member.role_updated', { name: member.displayName, role: roleLabel(role) }))
+  } catch (error) {
+    member.role = previous
+    console.error('修改成员角色失败:', error)
+    Message.error(error instanceof Error ? error.message : t('member.role_update_failed'))
+  }
+}
 
 // 返回是否允许关闭弹窗，校验失败或提交失败时保持弹窗打开
 async function submitAddMember(): Promise<boolean> {
@@ -480,18 +520,28 @@ function openPart(row: ProgressRow) {
 
           <a-tab-pane key="members" :title="$t('project_detail.tab_members')">
             <div v-if="canManage" class="project-detail__tab-actions">
-              <a-button type="primary" @click="addVisible = true">
+              <a-button type="primary" @click="openAddMemberModal">
                 <template #icon><icon-plus /></template>
                 {{ $t('member.add') }}
               </a-button>
             </div>
-            <a-table :data="memberList" :pagination="false">
+            <a-table :data="memberList" :pagination="{ pageSize: 20, hideOnSinglePage: true }">
               <template #columns>
                 <a-table-column :title="$t('member.col_username')" data-index="username" />
                 <a-table-column :title="$t('member.col_display_name')" data-index="displayName" />
-                <a-table-column :title="$t('member.col_role')">
+                <a-table-column :title="$t('member.col_role')" :width="160">
                   <template #cell="{ record }">
-                    {{ roleLabel((record as ProjectMember).role) }}
+                    <a-select
+                      v-if="canManage"
+                      :model-value="(record as ProjectMember).role"
+                      size="small"
+                      @change="(role) => changeMemberRole(record as ProjectMember, role as ProjectRole)"
+                    >
+                      <a-option value="translator">{{ $t('member.role.translator') }}</a-option>
+                      <a-option value="maintainer">{{ $t('member.role.maintainer') }}</a-option>
+                      <a-option value="owner">{{ $t('member.role.owner') }}</a-option>
+                    </a-select>
+                    <template v-else>{{ roleLabel((record as ProjectMember).role) }}</template>
                   </template>
                 </a-table-column>
                 <a-table-column v-if="canManage" :title="$t('member.col_action')" :width="120">
@@ -608,8 +658,9 @@ function openPart(row: ProgressRow) {
               <a-select
                 v-model="groupForm.members"
                 multiple
-                allow-create
-                :placeholder="$t('project_detail.group.members_placeholder')"
+                allow-search
+                :options="groupMemberOptions"
+                :placeholder="$t('project_detail.group.select_members_placeholder')"
               />
             </a-form-item>
           </a-form>
@@ -626,7 +677,14 @@ function openPart(row: ProgressRow) {
         <a-modal v-model:visible="addVisible" :title="$t('member.add')" :ok-loading="addSubmitting" :on-before-ok="submitAddMember">
           <a-form :model="addForm" layout="vertical">
             <a-form-item :label="$t('member.col_username')" required>
-              <a-input v-model="addForm.username" :placeholder="$t('member.username_placeholder')" allow-clear />
+              <a-select
+                v-model="addForm.username"
+                allow-search
+                :loading="userSearching"
+                :options="availableMemberOptions"
+                :placeholder="$t('member.select_user_placeholder')"
+                @search="loadUserCandidates"
+              />
             </a-form-item>
             <a-form-item :label="$t('member.col_role')">
               <a-select v-model="addForm.role">

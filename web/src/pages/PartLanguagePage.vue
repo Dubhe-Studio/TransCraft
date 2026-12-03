@@ -14,7 +14,9 @@ import {
   partLanguageProgressBySlug,
   removeLanguageMember,
   removePartLanguage,
+  updateLanguageMemberRole,
 } from '../api/part'
+import { useUserPicker } from '../composables/useUserPicker'
 import { downloadTranslationJson, parseFlatTranslationJson } from '../jsonLangFile'
 import { fromLangSegment, toLangSegment } from '../langSegment'
 import { formatNumber } from '../format'
@@ -195,6 +197,32 @@ async function confirmRemoveLanguage() {
 const addVisible = ref(false)
 const addForm = reactive<{ username: string; role: LanguageRole }>({ username: '', role: 'translator' })
 const addSubmitting = ref(false)
+const {
+  searching: userSearching,
+  options: availableMemberOptions,
+  loadCandidates: loadUserCandidates,
+} = useUserPicker(memberList)
+
+function openAddMemberModal() {
+  addForm.username = ''
+  addForm.role = 'translator'
+  addVisible.value = true
+  void loadUserCandidates()
+}
+
+async function changeMemberRole(member: LanguageMember, role: LanguageRole) {
+  if (!part.value) return
+  const previous = member.role
+  member.role = role
+  try {
+    await updateLanguageMemberRole(part.value.id, language.value, member.username, role)
+    Message.success(t('member.role_updated', { name: member.displayName, role: roleLabel(role) }))
+  } catch (error) {
+    member.role = previous
+    console.error('修改语言成员角色失败:', error)
+    Message.error(error instanceof Error ? error.message : t('member.role_update_failed'))
+  }
+}
 
 // 返回是否允许关闭弹窗，校验失败或提交失败时保持弹窗打开
 async function submitAddMember(): Promise<boolean> {
@@ -295,18 +323,27 @@ async function confirmRemove(member: LanguageMember) {
 
         <a-typography-title :heading="6" class="part-language__group-title">{{ $t('part_language.language_members') }}</a-typography-title>
         <div v-if="canManage" class="part-language__tab-actions">
-          <a-button type="primary" @click="addVisible = true">
+          <a-button type="primary" @click="openAddMemberModal">
             <template #icon><icon-plus /></template>
             {{ $t('member.add') }}
           </a-button>
         </div>
-        <a-table :data="memberList" :pagination="false">
+        <a-table :data="memberList" :pagination="{ pageSize: 20, hideOnSinglePage: true }">
           <template #columns>
             <a-table-column :title="$t('member.col_username')" data-index="username" />
             <a-table-column :title="$t('member.col_display_name')" data-index="displayName" />
-            <a-table-column :title="$t('member.col_role')">
+            <a-table-column :title="$t('member.col_role')" :width="160">
               <template #cell="{ record }">
-                {{ roleLabel((record as LanguageMember).role) }}
+                <a-select
+                  v-if="canManage"
+                  :model-value="(record as LanguageMember).role"
+                  size="small"
+                  @change="(role) => changeMemberRole(record as LanguageMember, role as LanguageRole)"
+                >
+                  <a-option value="translator">{{ $t('member.role.translator') }}</a-option>
+                  <a-option value="proofreader">{{ $t('member.role.proofreader') }}</a-option>
+                </a-select>
+                <template v-else>{{ roleLabel((record as LanguageMember).role) }}</template>
               </template>
             </a-table-column>
             <a-table-column v-if="canManage" :title="$t('member.col_action')" :width="120">
@@ -339,7 +376,14 @@ async function confirmRemove(member: LanguageMember) {
         <a-modal v-model:visible="addVisible" :title="$t('member.add_language_title')" :ok-loading="addSubmitting" :on-before-ok="submitAddMember">
           <a-form :model="addForm" layout="vertical">
             <a-form-item :label="$t('member.col_username')" required>
-              <a-input v-model="addForm.username" :placeholder="$t('member.username_placeholder')" allow-clear />
+              <a-select
+                v-model="addForm.username"
+                allow-search
+                :loading="userSearching"
+                :options="availableMemberOptions"
+                :placeholder="$t('member.select_user_placeholder')"
+                @search="loadUserCandidates"
+              />
             </a-form-item>
             <a-form-item :label="$t('member.col_role')">
               <a-select v-model="addForm.role">

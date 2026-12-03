@@ -75,6 +75,10 @@ export function addPartMember(id: number, input: MemberInput<PartRole>): Promise
   return post<PartMember[]>(`/parts/${id}/members`, input)
 }
 
+export function updatePartMemberRole(id: number, username: string, role: PartRole): Promise<void> {
+  return put<void>(`/parts/${id}/members/${encodeURIComponent(username)}`, { role })
+}
+
 export function removePartMember(id: number, username: string): Promise<void> {
   return del<void>(`/parts/${id}/members/${encodeURIComponent(username)}`)
 }
@@ -86,6 +90,10 @@ export function languageMembers(partId: number, language: string): Promise<Langu
 
 export function addLanguageMember(partId: number, language: string, input: MemberInput<LanguageRole>): Promise<LanguageMember[]> {
   return post<LanguageMember[]>(`/parts/${partId}/languages/${encodeURIComponent(language)}/members`, input)
+}
+
+export function updateLanguageMemberRole(partId: number, language: string, username: string, role: LanguageRole): Promise<void> {
+  return put<void>(`/parts/${partId}/languages/${encodeURIComponent(language)}/members/${encodeURIComponent(username)}`, { role })
 }
 
 export function removeLanguageMember(partId: number, language: string, username: string): Promise<void> {
