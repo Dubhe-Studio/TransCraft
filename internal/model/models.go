@@ -113,6 +113,100 @@ type SiteGroupMember struct {
 	UserID  uint64 `gorm:"primaryKey"`
 }
 
+// Project 表示平台下的一个国际化翻译项目。
+type Project struct {
+	ID                   uint64 `gorm:"primaryKey;autoIncrement"`
+	Slug                 string `gorm:"size:64;uniqueIndex;not null"`
+	Name                 string `gorm:"size:128;not null"`
+	Namespace            string `gorm:"size:128;not null"`
+	Description          string `gorm:"type:text;not null"`
+	FileMask             string `gorm:"size:512;not null;default:''"`
+	TemplatePath         string `gorm:"size:512;not null;default:''"`
+	ReferenceLanguage    string `gorm:"size:32;not null;default:'en_us'"`
+	CreatedByUserID      uint64 `gorm:"index;not null"`
+	CreatedBy            string `gorm:"size:64;not null"`
+	LastContributionAt   *time.Time
+	GitHubTokenEncrypted string `gorm:"type:text;not null"`
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+}
+
+// ProjectFollow 记录用户关注的项目关联。
+type ProjectFollow struct {
+	UserID    uint64 `gorm:"primaryKey"`
+	ProjectID uint64 `gorm:"primaryKey;index"`
+	CreatedAt time.Time
+}
+
+// ProjectMember 维护用户在项目中的管理或翻译角色。
+type ProjectMember struct {
+	ProjectID uint64 `gorm:"primaryKey"`
+	UserID    uint64 `gorm:"primaryKey;index"`
+	Role      string `gorm:"size:32;not null"`
+}
+
+// ProjectGroup 表示项目内的权限用户组（如携带 approve 批准权限）。
+type ProjectGroup struct {
+	ID          uint64      `gorm:"primaryKey;autoIncrement"`
+	ProjectID   uint64      `gorm:"uniqueIndex:idx_proj_group_name;not null"`
+	Name        string      `gorm:"size:128;uniqueIndex:idx_proj_group_name;not null"`
+	Permissions StringSlice `gorm:"type:text;not null"`
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+// ProjectGroupMember 维护项目级用户组与用户的归属关系。
+type ProjectGroupMember struct {
+	GroupID uint64 `gorm:"primaryKey"`
+	UserID  uint64 `gorm:"primaryKey;index"`
+}
+
+// Part 表示项目下关联版本库资产命名空间的一个翻译部件。
+type Part struct {
+	ID                   uint64 `gorm:"primaryKey;autoIncrement"`
+	ProjectID            uint64 `gorm:"uniqueIndex:idx_proj_part_slug;not null"`
+	Slug                 string `gorm:"size:64;uniqueIndex:idx_proj_part_slug;not null"`
+	Name                 string `gorm:"size:128;not null"`
+	Namespace            string `gorm:"size:128;not null"`
+	RepoURL              string `gorm:"size:512;not null;default:''"`
+	Branch               string `gorm:"size:128;not null;default:'main'"`
+	ForkOwner            string `gorm:"size:128;not null;default:''"`
+	ForkBranch           string `gorm:"size:128;not null;default:''"`
+	FileMask             string `gorm:"size:512;not null;default:''"`
+	TemplatePath         string `gorm:"size:512;not null;default:''"`
+	GitHubTokenEncrypted string `gorm:"type:text;not null"`
+	LastSyncedCommit     string `gorm:"size:64;not null;default:''"`
+	LastSyncedAt         *time.Time
+	LastSyncStatus       string `gorm:"size:32;not null;default:''"`
+	LastSyncError        string `gorm:"type:text;not null"`
+	PullRequestURL       string `gorm:"size:512;not null;default:''"`
+	PullRequestNumber    int    `gorm:"not null;default:0"`
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+}
+
+// PartLanguage 记录部件已启用的目标语言集合。
+type PartLanguage struct {
+	PartID       uint64 `gorm:"primaryKey"`
+	LanguageCode string `gorm:"primaryKey;size:32"`
+	CreatedAt    time.Time
+}
+
+// PartMember 维护部件级成员角色（maintainer / translator）。
+type PartMember struct {
+	PartID uint64 `gorm:"primaryKey"`
+	UserID uint64 `gorm:"primaryKey;index"`
+	Role   string `gorm:"size:32;not null"`
+}
+
+// LanguageMember 维护部件下具体语言的校对或翻译成员角色。
+type LanguageMember struct {
+	PartID       uint64 `gorm:"primaryKey"`
+	LanguageCode string `gorm:"primaryKey;size:32"`
+	UserID       uint64 `gorm:"primaryKey;index"`
+	Role         string `gorm:"size:32;not null"`
+}
+
 // AutoMigrate 执行核心基础实体的数据库表结构迁移。
 func AutoMigrate(db *gorm.DB) error {
 	return db.AutoMigrate(
@@ -122,5 +216,14 @@ func AutoMigrate(db *gorm.DB) error {
 		&SiteSetting{},
 		&SiteGroup{},
 		&SiteGroupMember{},
+		&Project{},
+		&ProjectFollow{},
+		&ProjectMember{},
+		&ProjectGroup{},
+		&ProjectGroupMember{},
+		&Part{},
+		&PartLanguage{},
+		&PartMember{},
+		&LanguageMember{},
 	)
 }

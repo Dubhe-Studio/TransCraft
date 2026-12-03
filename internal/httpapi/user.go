@@ -141,19 +141,30 @@ func (d *Deps) PublicProfile(ctx context.Context, c *app.RequestContext) {
 	if secondary == nil {
 		secondary = []string{}
 	}
+	followedOut := make([]projectSummaryView, 0)
+	if d.Projects != nil {
+		followedList, listErr := d.Projects.ListFollowed(ctx, user.ID)
+		if listErr != nil {
+			handleDomainError(c, "读取用户关注项目", listErr)
+			return
+		}
+		for i := range followedList {
+			followedOut = append(followedOut, toProjectSummaryView(&followedList[i], true))
+		}
+	}
 	c.JSON(consts.StatusOK, struct {
-		Username           string   `json:"username"`
-		DisplayName        string   `json:"displayName"`
-		AvatarURL          string   `json:"avatarUrl"`
-		PrimaryLanguage    string   `json:"primaryLanguage"`
-		SecondaryLanguages []string `json:"secondaryLanguages"`
-		Followed           []any    `json:"followed"`
+		Username           string               `json:"username"`
+		DisplayName        string               `json:"displayName"`
+		AvatarURL          string               `json:"avatarUrl"`
+		PrimaryLanguage    string               `json:"primaryLanguage"`
+		SecondaryLanguages []string             `json:"secondaryLanguages"`
+		Followed           []projectSummaryView `json:"followed"`
 	}{
 		Username:           user.Username,
 		DisplayName:        user.DisplayName,
 		AvatarURL:          user.AvatarURL,
 		PrimaryLanguage:    user.PrimaryLanguage,
 		SecondaryLanguages: secondary,
-		Followed:           []any{},
+		Followed:           followedOut,
 	})
 }

@@ -34,6 +34,23 @@ type SiteGroupRecord struct {
 	Members []string `json:"members"`
 }
 
+// MemberRecord 为项目或部件成员列表聚合后的用户信息视图。
+type MemberRecord struct {
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName"`
+	AvatarURL   string `json:"avatarUrl"`
+	Role        string `json:"role"`
+}
+
+// ProjectGroupRecord 为项目内权限用户组的接口聚合视图。
+type ProjectGroupRecord struct {
+	ID          uint64   `json:"id"`
+	ProjectID   uint64   `json:"projectId"`
+	Name        string   `json:"name"`
+	Permissions []string `json:"permissions"`
+	Members     []string `json:"members"`
+}
+
 // UserStore 定义账号、外部身份绑定与角色变更的持久化契约。
 type UserStore interface {
 	// Count 返回站内当前已注册账号总数，用于判断首个注册者是否应授予站点所有者权限。
@@ -88,4 +105,104 @@ type AdminStore interface {
 	UpdateSiteGroup(ctx context.Context, id uint64, name string, members []string) ([]SiteGroupRecord, error)
 	// DeleteSiteGroup 删除站点用户组及其成员关联记录。
 	DeleteSiteGroup(ctx context.Context, id uint64) error
+}
+
+// ProjectStore 定义项目配置、关注状态、成员角色与项目用户组的持久化契约。
+type ProjectStore interface {
+	// Create 写入新项目，并在同事务中赋予创建者 owner 成员角色与默认关注状态。
+	Create(ctx context.Context, project *model.Project, creatorID uint64) error
+	// FindByID 按数字主键读取项目。
+	FindByID(ctx context.Context, id uint64) (*model.Project, error)
+	// FindBySlug 按全站唯一地址标识读取项目。
+	FindBySlug(ctx context.Context, slug string) (*model.Project, error)
+	// FindByKey 支持按数字 ID 字符串或 slug 寻址项目。
+	FindByKey(ctx context.Context, key string) (*model.Project, error)
+	// Update 更新项目基本信息与路径掩码模板配置。
+	Update(ctx context.Context, project *model.Project) error
+	// Delete 删除项目并级联清理下属关注、成员、用户组与部件。
+	Delete(ctx context.Context, id uint64) error
+	// ListAll 按指定排序方式（name/creator/activity）返回站内全部项目。
+	ListAll(ctx context.Context, sortBy string) ([]model.Project, error)
+	// ListFollowed 返回指定用户当前关注的全部项目及完整关注项目编号集合。
+	ListFollowed(ctx context.Context, userID uint64) ([]model.Project, error)
+	// FollowedIDSet 返回用户已关注项目的 ID 映射，便于列表页面批量标注 followed。
+	FollowedIDSet(ctx context.Context, userID uint64) (map[uint64]bool, error)
+	// Follow 建立用户对项目的关注关联（幂等）。
+	Follow(ctx context.Context, userID, projectID uint64) error
+	// Unfollow 解除用户对项目的关注关联。
+	Unfollow(ctx context.Context, userID, projectID uint64) error
+	// IsFollowed 查询用户是否已关注指定项目。
+	IsFollowed(ctx context.Context, userID, projectID uint64) (bool, error)
+	// TouchContribution 更新项目最后贡献时间戳。
+	TouchContribution(ctx context.Context, projectID uint64) error
+	// UpdateGitHubToken 更新项目级加密 GitHub 访问令牌。
+	UpdateGitHubToken(ctx context.Context, projectID uint64, encryptedToken string) error
+	// FindMemberRole 查询用户在指定项目下的显式成员角色；未加入时返回空串。
+	FindMemberRole(ctx context.Context, projectID, userID uint64) (string, error)
+	// ListMembers 返回项目全部成员及其基本资料。
+	ListMembers(ctx context.Context, projectID uint64) ([]MemberRecord, error)
+	// AddMember 向项目添加成员并返回最新成员列表。
+	AddMember(ctx context.Context, projectID uint64, username, role string) ([]MemberRecord, error)
+	// UpdateMemberRole 更新指定项目成员的角色。
+	UpdateMemberRole(ctx context.Context, projectID uint64, username, role string) error
+	// RemoveMember 从项目中移除指定成员。
+	RemoveMember(ctx context.Context, projectID uint64, username string) error
+	// ListGroups 返回项目下全部用户组及其成员和权限列表。
+	ListGroups(ctx context.Context, projectID uint64) ([]ProjectGroupRecord, error)
+	// CreateGroup 新建项目用户组并返回该项目最新的完整用户组列表。
+	CreateGroup(ctx context.Context, projectID uint64, name string, permissions, members []string) ([]ProjectGroupRecord, error)
+	// UpdateGroup 更新指定项目用户组的名称、权限与成员列表，返回最新完整列表。
+	UpdateGroup(ctx context.Context, projectID, groupID uint64, name string, permissions, members []string) ([]ProjectGroupRecord, error)
+	// DeleteGroup 删除项目用户组及其成员关系。
+	DeleteGroup(ctx context.Context, projectID, groupID uint64) error
+	// UserHasGroupPermission 判断用户在项目内所属任一用户组是否授予指定权限标识。
+	UserHasGroupPermission(ctx context.Context, projectID, userID uint64, permission string) (bool, error)
+	// ManagedProjectIDs 返回用户以项目成员 owner/maintainer 身份直接管理的项目 ID 集合。
+	ManagedProjectIDs(ctx context.Context, userID uint64) (map[uint64]bool, error)
+}
+
+// PartStore 定义翻译部件、语言清单以及部件/语言级成员的持久化契约。
+type PartStore interface {
+	// Create 创建部件并将所属项目参考语言自动写入部件语言列表。
+	Create(ctx context.Context, part *model.Part, referenceLanguage string) error
+	// FindByID 按数字主键查询部件。
+	FindByID(ctx context.Context, id uint64) (*model.Part, error)
+	// FindBySlugs 通过项目 slug 与部件 slug 联合定位部件。
+	FindBySlugs(ctx context.Context, projectSlug, partSlug string) (*model.Part, error)
+	// ListByProject 查询指定项目下的全部部件列表。
+	ListByProject(ctx context.Context, projectID uint64) ([]model.Part, error)
+	// Update 保存部件名称、slug、VCS 配置及自定义路径覆盖。
+	Update(ctx context.Context, part *model.Part) error
+	// Delete 删除部件及其下属语言配置、成员与翻译数据。
+	Delete(ctx context.Context, id uint64) error
+	// ListLanguages 返回部件当前已开启的所有语言代码列表。
+	ListLanguages(ctx context.Context, partID uint64) ([]string, error)
+	// AddLanguage 为部件开启新的目标语言（幂等）。
+	AddLanguage(ctx context.Context, partID uint64, langCode string) error
+	// RemoveLanguage 从部件移除指定目标语言，并清理对应的语言级成员与译文记录。
+	RemoveLanguage(ctx context.Context, partID uint64, langCode string) error
+	// FindPartMemberRole 查询用户在指定部件下的显式角色；无记录返回空串。
+	FindPartMemberRole(ctx context.Context, partID, userID uint64) (string, error)
+	// ListPartMembers 返回部件级全部成员。
+	ListPartMembers(ctx context.Context, partID uint64) ([]MemberRecord, error)
+	// AddPartMember 添加部件级成员并返回最新成员列表。
+	AddPartMember(ctx context.Context, partID uint64, username, role string) ([]MemberRecord, error)
+	// UpdatePartMemberRole 调整部件级成员角色。
+	UpdatePartMemberRole(ctx context.Context, partID uint64, username, role string) error
+	// RemovePartMember 移除部件级成员。
+	RemovePartMember(ctx context.Context, partID uint64, username string) error
+	// FindLanguageMemberRole 查询用户在指定部件+语言下的显式角色；无记录返回空串。
+	FindLanguageMemberRole(ctx context.Context, partID uint64, langCode string, userID uint64) (string, error)
+	// ListLanguageMembers 返回部件下某具体语言的成员列表。
+	ListLanguageMembers(ctx context.Context, partID uint64, langCode string) ([]MemberRecord, error)
+	// AddLanguageMember 向指定语言添加校对或译者，并返回最新成员列表。
+	AddLanguageMember(ctx context.Context, partID uint64, langCode, username, role string) ([]MemberRecord, error)
+	// UpdateLanguageMemberRole 更新指定语言下的成员角色。
+	UpdateLanguageMemberRole(ctx context.Context, partID uint64, langCode, username, role string) error
+	// RemoveLanguageMember 从指定语言移除成员。
+	RemoveLanguageMember(ctx context.Context, partID uint64, langCode, username string) error
+	// UpdateSyncState 更新部件最近一次 Git 同步状态、提交哈希与 PR 链接信息。
+	UpdateSyncState(ctx context.Context, partID uint64, commit, status, errMsg, prURL string, prNumber int) error
+	// UpdateGitHubToken 更新部件级加密 GitHub 访问令牌。
+	UpdateGitHubToken(ctx context.Context, partID uint64, encryptedToken string) error
 }

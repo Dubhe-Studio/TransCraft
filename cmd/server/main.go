@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"transcraft/internal/access"
 	"transcraft/internal/auth"
 	"transcraft/internal/config"
 	"transcraft/internal/data"
@@ -52,6 +53,9 @@ func main() {
 
 	userStore := store.NewUserStore(db)
 	adminStore := store.NewAdminStore(db)
+	projectStore := store.NewProjectStore(db)
+	partStore := store.NewPartStore(db)
+	accessChecker := access.NewChecker(projectStore, partStore)
 	sessionStore := auth.NewRedisSessionStore(redisClient)
 	codeSender := auth.NewCodeSender(cfg.SMTP)
 	githubClient := auth.NewGitHubClient("", "")
@@ -63,6 +67,9 @@ func main() {
 		Redis:        redisClient,
 		Users:        userStore,
 		Admin:        adminStore,
+		Projects:     projectStore,
+		Parts:        partStore,
+		Access:       accessChecker,
 		Auth:         authenticator,
 		PublicURL:    cfg.Server.PublicURL,
 		TrustedProxy: cfg.Server.TrustedProxy,

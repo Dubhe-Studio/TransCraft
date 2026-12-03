@@ -11,6 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 
+	"transcraft/internal/access"
 	"transcraft/internal/auth"
 	"transcraft/internal/store"
 )
@@ -21,6 +22,9 @@ type Deps struct {
 	Redis        *redis.Client
 	Users        store.UserStore
 	Admin        store.AdminStore
+	Projects     store.ProjectStore
+	Parts        store.PartStore
+	Access       access.Checker
 	Auth         *auth.Authenticator
 	PublicURL    string
 	TrustedProxy bool
@@ -81,6 +85,44 @@ func NewServer(address string, deps *Deps) *server.Hertz {
 			adminGroup.PUT("/site-links", deps.UpdateSiteLinks)
 			adminGroup.GET("/github-auth", deps.AdminGetGitHubAuth)
 			adminGroup.PUT("/github-auth", deps.AdminUpdateGitHubAuth)
+		}
+
+		if deps.Projects != nil && deps.Parts != nil && deps.Access != nil {
+			authed.GET("/projects/followed", deps.ListFollowedProjects)
+			authed.GET("/projects/manageable", deps.ListManageableProjects)
+			authed.GET("/projects", deps.ListSiteProjects)
+			authed.POST("/projects", deps.CreateProject)
+			authed.GET("/projects/:id", deps.ProjectDetail)
+			authed.PUT("/projects/:id", deps.UpdateProject)
+			authed.DELETE("/projects/:id", deps.DeleteProject)
+			authed.POST("/projects/:id/follow", deps.FollowProject)
+			authed.DELETE("/projects/:id/follow", deps.UnfollowProject)
+			authed.GET("/projects/:id/members", deps.ListProjectMembers)
+			authed.POST("/projects/:id/members", deps.AddProjectMember)
+			authed.PUT("/projects/:id/members/:username", deps.UpdateProjectMemberRole)
+			authed.DELETE("/projects/:id/members/:username", deps.RemoveProjectMember)
+			authed.GET("/projects/:id/groups", deps.ListProjectGroups)
+			authed.POST("/projects/:id/groups", deps.CreateProjectGroup)
+			authed.PUT("/projects/:id/groups/:groupId", deps.UpdateProjectGroup)
+			authed.DELETE("/projects/:id/groups/:groupId", deps.DeleteProjectGroup)
+			authed.GET("/projects/:id/parts/:partSlug", deps.PartDetailBySlug)
+			authed.GET("/projects/:id/parts/:partSlug/languages", deps.PartLanguageProgressBySlug)
+
+			authed.POST("/parts", deps.CreatePart)
+			authed.GET("/parts/:id", deps.PartDetail)
+			authed.PUT("/parts/:id", deps.UpdatePart)
+			authed.DELETE("/parts/:id", deps.DeletePart)
+			authed.GET("/parts/:id/languages", deps.PartLanguageProgress)
+			authed.POST("/parts/:id/languages", deps.AddPartLanguage)
+			authed.DELETE("/parts/:id/languages/:code", deps.RemovePartLanguage)
+			authed.GET("/parts/:id/members", deps.ListPartMembers)
+			authed.POST("/parts/:id/members", deps.AddPartMember)
+			authed.PUT("/parts/:id/members/:username", deps.UpdatePartMemberRole)
+			authed.DELETE("/parts/:id/members/:username", deps.RemovePartMember)
+			authed.GET("/parts/:id/languages/:code/members", deps.ListLanguageMembers)
+			authed.POST("/parts/:id/languages/:code/members", deps.AddLanguageMember)
+			authed.PUT("/parts/:id/languages/:code/members/:username", deps.UpdateLanguageMemberRole)
+			authed.DELETE("/parts/:id/languages/:code/members/:username", deps.RemoveLanguageMember)
 		}
 	}
 
