@@ -19,6 +19,7 @@ import { siteLinks, updateSiteLinks } from '../api/site'
 import { formatDate } from '../format'
 import { useLocaleStore } from '@/i18n'
 import { useSiteStore } from '../stores/site'
+import WeblateMigrationPanel from '../components/WeblateMigrationPanel.vue'
 import type { AdminUser, InviteCode, SiteGroup, SiteGroupInput, SiteLinks, UserRole } from '../api/types'
 
 const { t } = useI18n()
@@ -230,6 +231,14 @@ async function confirmDeleteGroup(group: SiteGroup) {
     Message.error(error instanceof Error ? error.message : t('admin.delete_failed'))
   }
 }
+
+async function refreshUsersAfterMigration() {
+  try {
+    userList.value = await adminUsers()
+  } catch (error) {
+    console.error('迁移完成后刷新用户列表失败:', error)
+  }
+}
 </script>
 
 <template>
@@ -386,6 +395,10 @@ async function confirmDeleteGroup(group: SiteGroup) {
               <a-button type="primary" html-type="submit" :loading="linksSaving">{{ $t('admin.save_site_links') }}</a-button>
             </a-form-item>
           </a-form>
+        </a-tab-pane>
+
+        <a-tab-pane key="migration" :title="$t('admin.tab_migration')">
+          <WeblateMigrationPanel @completed="refreshUsersAfterMigration" />
         </a-tab-pane>
       </a-tabs>
     </a-spin>

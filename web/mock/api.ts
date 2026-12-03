@@ -4,6 +4,15 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Connect, Plugin } from 'vite'
 import { SLUG_MAX_LENGTH, SLUG_PATTERN } from '../src/slug.js'
+import {
+  getLatestMigrationTask,
+  getMigrationTaskById,
+  probeWeblateSource,
+  retryWeblateMigrationTask,
+  startWeblateMigrationTask,
+  validWeblateUrl,
+  type LocalTranslationStore,
+} from './weblateMigration.ts'
 import type {
   AdminUser,
   ImportResult,
@@ -30,6 +39,7 @@ import type {
   UserOption,
   UserProfile,
   UserPublicProfile,
+  WeblateMigrationInput,
 } from '../src/api/types.ts'
 
 // 使用 admin 角色以便开发时能看到全部菜单项
@@ -1948,6 +1958,114 @@ async function route(
       support: body.support,
     }
     sendJson(res, 200, siteLinkConfig)
+    return
+  }
+
+  const migrationStore: LocalTranslationStore = {
+    projects,
+    followed,
+    parts,
+    partStats,
+    partLanguagePercents,
+    entries,
+    savedTargets,
+    savedApproved,
+    suggestionList,
+    members,
+    mockUsers,
+    allocateSuggestionId: () => nextSuggestionId++,
+    currentUsername: () => sessionUser.username,
+  }
+
+  if (req.method === 'POST' && path === '/api/admin/migrations/weblate/probe') {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : ''
+    const apiToken = typeof body.apiToken === 'string' ? body.apiToken.trim() : ''
+    if (!validWeblateUrl(baseUrl)) {
+      sendJson(res, 400, { message: '请输入以 http:// 或 https:// 开头的合法 Weblate 地址' })
+      return
+    }
+    if (!apiToken) {
+      sendJson(res, 400, { message: '请输入 Weblate 管理员 API 令牌' })
+      return
+    }
+    sendJson(res, 200, probeWeblateSource(baseUrl, migrationStore))
+    return
+  }
+
+  if (req.method === 'GET' && path === '/api/admin/migrations/weblate/latest') {
+    if (!requireAdmin(req, res)) return
+    sendJson(res, 200, getLatestMigrationTask())
+    return
+  }
+
+  if (req.method === 'POST' && path === '/api/admin/migrations/weblate') {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : ''
+    const apiToken = typeof body.apiToken === 'string' ? body.apiToken.trim() : ''
+    const components = Array.isArray(body.components)
+      ? body.components.filter((c): c is string => typeof c === 'string')
+      : []
+    if (!validWeblateUrl(baseUrl) || !apiToken) {
+      sendJson(res, 400, { message: '请提供合法的 Weblate 地址与 API 令牌' })
+      return
+    }
+    if (components.length === 0) {
+      sendJson(res, 400, { message: '请至少选择一个要迁移的部件' })
+      return
+    }
+    const input: WeblateMigrationInput = {
+      baseUrl,
+      apiToken,
+      components,
+      includeApproved: Boolean(body.includeApproved),
+      includeSuggestions: Boolean(body.includeSuggestions),
+      includeUsers: Boolean(body.includeUsers),
+      preferWeblateTranslations: Boolean(body.preferWeblateTranslations),
+      conflictPolicy: body.conflictPolicy === 'overwrite' ? 'overwrite' : 'skip',
+    }
+    const task = startWeblateMigrationTask(input, migrationStore)
+    if (!task) {
+      sendJson(res, 400, { message: '选中的部件在 Weblate 实例中不存在' })
+      return
+    }
+    sendJson(res, 200, task)
+    return
+  }
+
+  const migrationRetryMatch = /^\/api\/admin\/migrations\/weblate\/([^/]+)\/retry$/.exec(path)
+  if (req.method === 'POST' && migrationRetryMatch) {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    const apiToken = typeof body.apiToken === 'string' ? body.apiToken.trim() : ''
+    if (!apiToken) {
+      sendJson(res, 400, { message: '重试迁移需要重新提供 API 令牌' })
+      return
+    }
+    const result = retryWeblateMigrationTask(decodeURIComponent(migrationRetryMatch[1]), migrationStore)
+    if (!result.task) {
+      sendJson(res, 404, { message: '迁移任务不存在' })
+      return
+    }
+    if (result.alreadyRunning) {
+      sendJson(res, 409, { message: '迁移任务仍在运行中' })
+      return
+    }
+    sendJson(res, 200, result.task)
+    return
+  }
+
+  const migrationDetailMatch = /^\/api\/admin\/migrations\/weblate\/([^/]+)$/.exec(path)
+  if (req.method === 'GET' && migrationDetailMatch) {
+    if (!requireAdmin(req, res)) return
+    const task = getMigrationTaskById(decodeURIComponent(migrationDetailMatch[1]))
+    if (!task) {
+      sendJson(res, 404, { message: '迁移任务不存在' })
+      return
+    }
+    sendJson(res, 200, task)
     return
   }
 

@@ -253,3 +253,77 @@ export interface LanguageProgress {
   untranslatedStrings: number
   totalStrings: number
 }
+
+// Weblate 迁移探测返回的部件预览
+export interface WeblateComponentPreview {
+  slug: string
+  name: string
+  repoUrl: string
+  branch: string
+  fileMask: string
+  templatePath: string
+  languageCount: number
+  stringCount: number
+}
+
+// Weblate 迁移探测返回的项目预览
+export interface WeblateProjectPreview {
+  slug: string
+  name: string
+  webUrl: string
+  referenceLanguage: string
+  existsLocally: boolean
+  components: WeblateComponentPreview[]
+}
+
+export interface WeblateProbeResult {
+  version: string
+  siteTitle: string
+  userCount: number
+  projects: WeblateProjectPreview[]
+}
+
+export type WeblateConflictPolicy = 'skip' | 'overwrite'
+
+export interface WeblateMigrationInput {
+  baseUrl: string
+  apiToken: string
+  // 选中迁移的部件标识列表，格式为 "<projectSlug>/<componentSlug>"
+  components: string[]
+  includeApproved: boolean
+  includeSuggestions: boolean
+  includeUsers: boolean
+  preferWeblateTranslations: boolean
+  conflictPolicy: WeblateConflictPolicy
+}
+
+export type MigrationItemStatus = 'pending' | 'running' | 'done' | 'skipped' | 'failed'
+
+export type MigrationTaskStatus = 'running' | 'completed' | 'completed_with_errors' | 'failed'
+
+export interface MigrationItemResult {
+  target: string
+  projectSlug: string
+  componentSlug: string
+  name: string
+  status: MigrationItemStatus
+  importedStrings: number
+  importedSuggestions: number
+  message: string
+}
+
+export interface WeblateMigrationTask {
+  id: string
+  sourceUrl: string
+  status: MigrationTaskStatus
+  totalItems: number
+  completedItems: number
+  importedProjects: number
+  importedParts: number
+  importedStrings: number
+  importedSuggestions: number
+  importedUsers: number
+  startedAt: string
+  finishedAt: string
+  items: MigrationItemResult[]
+}
