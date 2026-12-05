@@ -18,6 +18,8 @@ TransCraft 是一个多人协作的多项目翻译管理平台，面向 Minecraf
 
 ### Docker Desktop 一键部署测试（推荐）
 
+预构建的多架构镜像（支持 `linux/amd64` 与 `linux/arm64`）会在推送至 `main` 分支或版本标签时自动发布至 GitHub 容器镜像仓库（GitHub Container Registry，简称 GHCR）：`docker pull ghcr.io/dubhe-studio/transcraft:latest`。
+
 ```bash
 docker compose up -d --build             # 启动 PostgreSQL 17、Redis 7 与 TransCraft（访问 http://127.0.0.1:8080）
 ```

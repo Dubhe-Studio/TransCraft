@@ -18,6 +18,8 @@ The platform is under active development; see [TODO.md](TODO.md) for the roadmap
 
 ### Quick Start with Docker Desktop (Recommended)
 
+Prebuilt multi-architecture images (`linux/amd64` and `linux/arm64`) are automatically published to GitHub Container Registry (GHCR) on pushes to `main` and version tags: `docker pull ghcr.io/dubhe-studio/transcraft:latest`.
+
 ```bash
 docker compose up -d --build             # starts PostgreSQL 17, Redis 7, and TransCraft on http://127.0.0.1:8080
 ```
