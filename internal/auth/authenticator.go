@@ -45,6 +45,7 @@ func (e *InputError) Error() string {
 type GitHubBindingView struct {
 	ExternalID string `json:"externalId"`
 	Login      string `json:"login"`
+	AvatarURL  string `json:"avatarUrl"`
 }
 
 // UserView 为返回给前端的当前登录用户摘要结构，字段名与前端 TypeScript 契约一致。
@@ -217,6 +218,16 @@ func ToUserView(user *model.User) UserView {
 	}
 }
 
+func applyGitHubBinding(view *UserView, ident model.UserIdentity) {
+	ghAvatar := model.GitHubAvatarURL(ident.ExternalID, ident.ExternalAvatarURL)
+	view.GitHub = &GitHubBindingView{
+		ExternalID: ident.ExternalID,
+		Login:      ident.ExternalLogin,
+		AvatarURL:  ghAvatar,
+	}
+	view.AvatarURL = model.ResolveAvatarURL(view.AvatarURL, ident.ExternalID, ident.ExternalAvatarURL)
+}
+
 // BuildUserView 组装包含外部身份绑定状态的完整当前用户视图。
 func (a *Authenticator) BuildUserView(ctx context.Context, user *model.User) (UserView, error) {
 	view := ToUserView(user)
@@ -227,10 +238,7 @@ func (a *Authenticator) BuildUserView(ctx context.Context, user *model.User) (Us
 		}
 		return UserView{}, err
 	}
-	view.GitHub = &GitHubBindingView{
-		ExternalID: ident.ExternalID,
-		Login:      ident.ExternalLogin,
-	}
+	applyGitHubBinding(&view, *ident)
 	return view, nil
 }
 
@@ -240,18 +248,15 @@ func (a *Authenticator) BuildUserViews(ctx context.Context, users []model.User) 
 	if err != nil {
 		return nil, err
 	}
-	byUser := make(map[uint64]*GitHubBindingView, len(idents))
+	byUser := make(map[uint64]model.UserIdentity, len(idents))
 	for i := range idents {
-		byUser[idents[i].UserID] = &GitHubBindingView{
-			ExternalID: idents[i].ExternalID,
-			Login:      idents[i].ExternalLogin,
-		}
+		byUser[idents[i].UserID] = idents[i]
 	}
 	views := make([]UserView, 0, len(users))
 	for i := range users {
 		view := ToUserView(&users[i])
-		if gh, ok := byUser[users[i].ID]; ok {
-			view.GitHub = gh
+		if ident, ok := byUser[users[i].ID]; ok {
+			applyGitHubBinding(&view, ident)
 		}
 		views = append(views, view)
 	}
@@ -1022,17 +1027,23 @@ func (a *Authenticator) bindGitHubUser(ctx context.Context, userID uint64, ghUse
 	if ident != nil && ident.ExternalID != ghUser.ID {
 		return nil, &InputError{Status: 409, Message: "当前账号已绑定其他 GitHub 账号，请先解除绑定"}
 	}
+	ghAvatar := strings.TrimSpace(ghUser.AvatarURL)
 	if ident == nil {
 		if linkErr := a.users.LinkIdentity(ctx, &model.UserIdentity{
-			UserID:        userID,
-			Provider:      "github",
-			ExternalID:    ghUser.ID,
-			ExternalLogin: ghUser.Login,
+			UserID:            userID,
+			Provider:          "github",
+			ExternalID:        ghUser.ID,
+			ExternalLogin:     ghUser.Login,
+			ExternalAvatarURL: ghAvatar,
 		}); linkErr != nil {
 			if errors.Is(linkErr, store.ErrConflict) {
 				return nil, &InputError{Status: 409, Message: "该 GitHub 账号或当前账号已存在冲突绑定"}
 			}
 			return nil, linkErr
+		}
+	} else if ident.ExternalLogin != ghUser.Login || ident.ExternalAvatarURL != ghAvatar {
+		if updateErr := a.users.UpdateIdentity(ctx, userID, "github", ghUser.Login, ghAvatar); updateErr != nil {
+			return nil, updateErr
 		}
 	}
 
@@ -1086,6 +1097,12 @@ func (a *Authenticator) loginWithGitHubUser(ctx context.Context, ghUser *GitHubU
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
+	ghAvatar := strings.TrimSpace(ghUser.AvatarURL)
+	if user != nil {
+		if updateErr := a.users.UpdateIdentity(ctx, user.ID, "github", ghUser.Login, ghAvatar); updateErr != nil && !errors.Is(updateErr, store.ErrNotFound) {
+			return nil, updateErr
+		}
+	}
 
 	if user == nil && ghUser.Email != "" && ghUser.EmailVerified {
 		existing, findErr := a.users.FindByEmail(ctx, strings.ToLower(ghUser.Email))
@@ -1102,15 +1119,20 @@ func (a *Authenticator) loginWithGitHubUser(ctx context.Context, ghUser *GitHubU
 			}
 			if boundIdent == nil {
 				if linkErr := a.users.LinkIdentity(ctx, &model.UserIdentity{
-					UserID:        existing.ID,
-					Provider:      "github",
-					ExternalID:    ghUser.ID,
-					ExternalLogin: ghUser.Login,
+					UserID:            existing.ID,
+					Provider:          "github",
+					ExternalID:        ghUser.ID,
+					ExternalLogin:     ghUser.Login,
+					ExternalAvatarURL: ghAvatar,
 				}); linkErr != nil {
 					if errors.Is(linkErr, store.ErrConflict) {
 						return nil, &InputError{Status: 409, Message: "该 GitHub 账号或邮箱已绑定其他站内账号"}
 					}
 					return nil, linkErr
+				}
+			} else if boundIdent.ExternalLogin != ghUser.Login || boundIdent.ExternalAvatarURL != ghAvatar {
+				if updateErr := a.users.UpdateIdentity(ctx, existing.ID, "github", ghUser.Login, ghAvatar); updateErr != nil {
+					return nil, updateErr
 				}
 			}
 			user = existing
@@ -1173,14 +1195,15 @@ func (a *Authenticator) createUserForGitHub(ctx context.Context, ghUser *GitHubU
 			Email:              email,
 			PasswordHash:       "",
 			DisplayName:        ghUser.Name,
-			AvatarURL:          ghUser.AvatarURL,
+			AvatarURL:          "",
 			PrimaryLanguage:    "zh_cn",
 			SecondaryLanguages: model.StringSlice{},
 		}
 		identity := &model.UserIdentity{
-			Provider:      "github",
-			ExternalID:    ghUser.ID,
-			ExternalLogin: ghUser.Login,
+			Provider:          "github",
+			ExternalID:        ghUser.ID,
+			ExternalLogin:     ghUser.Login,
+			ExternalAvatarURL: strings.TrimSpace(ghUser.AvatarURL),
 		}
 		err := a.users.CreateWithIdentity(ctx, user, identity)
 		if err == nil {

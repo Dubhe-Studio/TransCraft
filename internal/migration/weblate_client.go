@@ -86,6 +86,8 @@ type WeblateUser struct {
 	FullName    string `json:"full_name"`
 	Email       string `json:"email"`
 	IsSuperuser bool   `json:"is_superuser"`
+	IsBot       bool   `json:"is_bot"`
+	IsActive    *bool  `json:"is_active"`
 }
 
 // WeblateClient 抽象 Weblate REST API 访问契约，便于单测注入模拟服务端。

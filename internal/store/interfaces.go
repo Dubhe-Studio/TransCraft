@@ -77,8 +77,12 @@ type UserStore interface {
 	FindIdentityByUser(ctx context.Context, userID uint64, provider string) (*model.UserIdentity, error)
 	// ListIdentitiesByProvider 批量读取指定外部身份提供商的全部绑定记录，避免管理列表产生 N+1 查询。
 	ListIdentitiesByProvider(ctx context.Context, provider string) ([]model.UserIdentity, error)
+	// ListIdentitiesByUserIDs 批量查询指定用户集合在某个外部身份提供商下的绑定记录，用于按需解析头像并避免全表扫描或 N+1 查询。
+	ListIdentitiesByUserIDs(ctx context.Context, userIDs []uint64, provider string) ([]model.UserIdentity, error)
 	// LinkIdentity 建立本地账号与外部身份提供商的绑定关系。
 	LinkIdentity(ctx context.Context, identity *model.UserIdentity) error
+	// UpdateIdentity 刷新已绑定外部身份的登录名与头像地址，使第三方资料变更能够同步到站内展示。
+	UpdateIdentity(ctx context.Context, userID uint64, provider, externalLogin, externalAvatarURL string) error
 	// UnlinkIdentity 解除本地账号与指定外部身份提供商的绑定关系。
 	UnlinkIdentity(ctx context.Context, userID uint64, provider string) error
 	// UpdateProfile 更新用户显示名、头像与语言偏好。

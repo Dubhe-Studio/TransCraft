@@ -144,18 +144,19 @@ func (s *gormPartStore) FindPartMemberRole(ctx context.Context, partID, userID u
 }
 
 func (s *gormPartStore) ListPartMembers(ctx context.Context, partID uint64) ([]MemberRecord, error) {
-	items := make([]MemberRecord, 0)
+	rows := make([]memberAvatarRow, 0)
 	err := s.db.WithContext(ctx).
 		Table("part_members").
-		Select("users.username, users.display_name, users.avatar_url, part_members.role").
+		Select("users.username, users.display_name, users.avatar_url, part_members.role, COALESCE(gh.external_id, '') AS github_external_id, COALESCE(gh.external_avatar_url, '') AS github_avatar_url").
 		Joins("JOIN users ON users.id = part_members.user_id").
+		Joins("LEFT JOIN user_identities AS gh ON gh.user_id = users.id AND gh.provider = ?", "github").
 		Where("part_members.part_id = ?", partID).
 		Order("users.id ASC").
-		Scan(&items).Error
+		Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	return items, nil
+	return toMemberRecords(rows), nil
 }
 
 func (s *gormPartStore) AddPartMember(ctx context.Context, partID uint64, username, role string) ([]MemberRecord, error) {
@@ -221,18 +222,19 @@ func (s *gormPartStore) FindLanguageMemberRole(ctx context.Context, partID uint6
 }
 
 func (s *gormPartStore) ListLanguageMembers(ctx context.Context, partID uint64, langCode string) ([]MemberRecord, error) {
-	items := make([]MemberRecord, 0)
+	rows := make([]memberAvatarRow, 0)
 	err := s.db.WithContext(ctx).
 		Table("language_members").
-		Select("users.username, users.display_name, users.avatar_url, language_members.role").
+		Select("users.username, users.display_name, users.avatar_url, language_members.role, COALESCE(gh.external_id, '') AS github_external_id, COALESCE(gh.external_avatar_url, '') AS github_avatar_url").
 		Joins("JOIN users ON users.id = language_members.user_id").
+		Joins("LEFT JOIN user_identities AS gh ON gh.user_id = users.id AND gh.provider = ?", "github").
 		Where("language_members.part_id = ? AND language_members.language_code = ?", partID, langCode).
 		Order("users.id ASC").
-		Scan(&items).Error
+		Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	return items, nil
+	return toMemberRecords(rows), nil
 }
 
 func (s *gormPartStore) AddLanguageMember(ctx context.Context, partID uint64, langCode, username, role string) ([]MemberRecord, error) {

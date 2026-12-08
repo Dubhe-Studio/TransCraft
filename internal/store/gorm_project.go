@@ -254,19 +254,42 @@ func (s *gormProjectStore) FindMemberRole(ctx context.Context, projectID, userID
 	return member.Role, nil
 }
 
+type memberAvatarRow struct {
+	Username         string `gorm:"column:username"`
+	DisplayName      string `gorm:"column:display_name"`
+	AvatarURL        string `gorm:"column:avatar_url"`
+	Role             string `gorm:"column:role"`
+	GitHubExternalID string `gorm:"column:github_external_id"`
+	GitHubAvatarURL  string `gorm:"column:github_avatar_url"`
+}
+
+func toMemberRecords(rows []memberAvatarRow) []MemberRecord {
+	items := make([]MemberRecord, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, MemberRecord{
+			Username:    row.Username,
+			DisplayName: row.DisplayName,
+			AvatarURL:   model.ResolveAvatarURL(row.AvatarURL, row.GitHubExternalID, row.GitHubAvatarURL),
+			Role:        row.Role,
+		})
+	}
+	return items
+}
+
 func listProjectMembersWithDB(ctx context.Context, db *gorm.DB, projectID uint64) ([]MemberRecord, error) {
-	items := make([]MemberRecord, 0)
+	rows := make([]memberAvatarRow, 0)
 	err := db.WithContext(ctx).
 		Table("project_members").
-		Select("users.username, users.display_name, users.avatar_url, project_members.role").
+		Select("users.username, users.display_name, users.avatar_url, project_members.role, COALESCE(gh.external_id, '') AS github_external_id, COALESCE(gh.external_avatar_url, '') AS github_avatar_url").
 		Joins("JOIN users ON users.id = project_members.user_id").
+		Joins("LEFT JOIN user_identities AS gh ON gh.user_id = users.id AND gh.provider = ?", "github").
 		Where("project_members.project_id = ?", projectID).
 		Order("users.id ASC").
-		Scan(&items).Error
+		Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
-	return items, nil
+	return toMemberRecords(rows), nil
 }
 
 func (s *gormProjectStore) ListMembers(ctx context.Context, projectID uint64) ([]MemberRecord, error) {

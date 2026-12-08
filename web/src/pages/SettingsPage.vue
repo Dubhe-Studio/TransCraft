@@ -61,6 +61,8 @@ const githubUnbinding = ref(false)
 let unmounted = false
 
 const canUnbindGitHub = computed(() => Boolean(auth.user?.emailBound && auth.user?.hasPassword))
+const avatarPreviewUrl = computed(() => profileForm.avatarUrl.trim() || auth.user?.github?.avatarUrl || '')
+const avatarInitial = computed(() => (profileForm.displayName.trim() || auth.user?.displayName || '?').charAt(0))
 
 function clearEmailCountdown() {
   if (emailCountdownTimer !== undefined) {
@@ -140,7 +142,8 @@ watch(
   (user) => {
     if (!user) return
     profileForm.displayName = user.displayName
-    profileForm.avatarUrl = user.avatarUrl
+    const usesGitHubAvatar = Boolean(user.github?.avatarUrl && user.avatarUrl === user.github.avatarUrl)
+    profileForm.avatarUrl = usesGitHubAvatar ? '' : user.avatarUrl
     profileForm.primaryLanguage = user.primaryLanguage
     profileForm.secondaryLanguages = [...user.secondaryLanguages]
   },
@@ -347,8 +350,34 @@ async function savePassword() {
           <a-form-item field="displayName" :label="$t('settings.display_name')">
             <a-input v-model="profileForm.displayName" allow-clear />
           </a-form-item>
-          <a-form-item field="avatarUrl" :label="$t('settings.avatar_url')" :extra="$t('settings.avatar_hint')">
-            <a-input v-model="profileForm.avatarUrl" placeholder="https://…" allow-clear />
+          <a-form-item
+            field="avatarUrl"
+            :label="$t('settings.avatar_url')"
+            :extra="auth.user?.github ? $t('settings.avatar_hint_github') : $t('settings.avatar_hint')"
+          >
+            <div class="settings__avatar-row">
+              <a-avatar
+                :key="avatarPreviewUrl || 'initial'"
+                :size="40"
+                :image-url="avatarPreviewUrl || undefined"
+                object-fit="cover"
+                class="settings__avatar-preview"
+              >
+                {{ avatarInitial }}
+                <template #error>{{ avatarInitial }}</template>
+              </a-avatar>
+              <a-input
+                v-model="profileForm.avatarUrl"
+                :placeholder="auth.user?.github?.avatarUrl || 'https://…'"
+                allow-clear
+              />
+              <a-button
+                v-if="auth.user?.github && profileForm.avatarUrl.trim() !== ''"
+                @click="profileForm.avatarUrl = ''"
+              >
+                {{ $t('settings.use_github_avatar') }}
+              </a-button>
+            </div>
           </a-form-item>
           <a-form-item field="primaryLanguage" :label="$t('settings.primary_language')">
             <a-select
@@ -529,6 +558,22 @@ async function savePassword() {
 .settings {
   &__form {
     max-width: 480px;
+  }
+
+  &__avatar-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+
+    @media (max-width: 520px) {
+      flex-wrap: wrap;
+    }
+  }
+
+  &__avatar-preview {
+    flex-shrink: 0;
+    background-color: rgb(var(--primary-6));
   }
 
   &__divider {

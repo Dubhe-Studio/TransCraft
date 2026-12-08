@@ -162,17 +162,32 @@ func TestUserStoreIdentityBindingAndEmailUpdate(t *testing.T) {
 	}
 
 	if err := users.LinkIdentity(ctx, &model.UserIdentity{
-		UserID:        alice.ID,
-		Provider:      "github",
-		ExternalID:    "gh-1",
-		ExternalLogin: "alice-gh",
+		UserID:            alice.ID,
+		Provider:          "github",
+		ExternalID:        "gh-1",
+		ExternalLogin:     "alice-gh",
+		ExternalAvatarURL: "https://avatars.example.com/u/1",
 	}); err != nil {
 		t.Fatalf("绑定身份失败: %v", err)
 	}
 
 	ident, err := users.FindIdentityByUser(ctx, alice.ID, "github")
-	if err != nil || ident.ExternalID != "gh-1" || ident.ExternalLogin != "alice-gh" {
+	if err != nil || ident.ExternalID != "gh-1" || ident.ExternalLogin != "alice-gh" || ident.ExternalAvatarURL != "https://avatars.example.com/u/1" {
 		t.Fatalf("按用户查询外部身份异常: (%+v, %v)", ident, err)
+	}
+
+	if err := users.UpdateIdentity(ctx, alice.ID, "github", "alice-renamed", "https://avatars.example.com/u/1-v2"); err != nil {
+		t.Fatalf("刷新外部身份失败: %v", err)
+	}
+	if err := users.UpdateIdentity(ctx, bob.ID, "github", "missing", "https://avatars.example.com/u/missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("更新不存在的身份期望 ErrNotFound，got %v", err)
+	}
+	listed, err := users.ListIdentitiesByUserIDs(ctx, []uint64{alice.ID, bob.ID}, "github")
+	if err != nil || len(listed) != 1 || listed[0].ExternalLogin != "alice-renamed" || listed[0].ExternalAvatarURL != "https://avatars.example.com/u/1-v2" {
+		t.Fatalf("批量按用户查询外部身份异常: (%+v, %v)", listed, err)
+	}
+	if emptyList, err := users.ListIdentitiesByUserIDs(ctx, nil, "github"); err != nil || len(emptyList) != 0 {
+		t.Fatalf("空用户列表批量查询应返回空切片: (%+v, %v)", emptyList, err)
 	}
 
 	// 同一用户不可在同一提供商下重复绑定第二个外部账号
@@ -193,6 +208,71 @@ func TestUserStoreIdentityBindingAndEmailUpdate(t *testing.T) {
 		ExternalLogin: "alice-gh",
 	}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("跨账号重复绑定外部身份期望 ErrConflict，got %v", err)
+	}
+
+	// 验证项目、部件与语言成员列表均能按需回退到 GitHub 头像，且自定义头像优先级更高
+	carol := &model.User{
+		Username:    "carol",
+		Email:       "carol@example.com",
+		DisplayName: "Carol",
+		AvatarURL:   "https://example.com/carol-custom.png",
+	}
+	if err := users.Create(ctx, carol); err != nil {
+		t.Fatalf("创建 carol 失败: %v", err)
+	}
+	if err := users.LinkIdentity(ctx, &model.UserIdentity{
+		UserID:            carol.ID,
+		Provider:          "github",
+		ExternalID:        "9002",
+		ExternalLogin:     "carol-gh",
+		ExternalAvatarURL: "https://avatars.example.com/u/9002",
+	}); err != nil {
+		t.Fatalf("绑定 carol 身份失败: %v", err)
+	}
+	// Bob 模拟旧版未写入 ExternalAvatarURL 的绑定记录，应自动回退到 avatars.githubusercontent.com/u/<id>
+	if err := users.LinkIdentity(ctx, &model.UserIdentity{
+		UserID:        bob.ID,
+		Provider:      "github",
+		ExternalID:    "9001",
+		ExternalLogin: "bob-gh",
+	}); err != nil {
+		t.Fatalf("绑定 bob 身份失败: %v", err)
+	}
+
+	projStore := NewProjectStore(db)
+	partStore := NewPartStore(db)
+	proj := &model.Project{Slug: "avatar-proj", Name: "Avatar Proj", Namespace: "avatar", ReferenceLanguage: "en_us", CreatedBy: alice.Username}
+	if err := projStore.Create(ctx, proj, alice.ID); err != nil {
+		t.Fatalf("创建项目失败: %v", err)
+	}
+	if _, err := projStore.AddMember(ctx, proj.ID, bob.Username, "maintainer"); err != nil {
+		t.Fatalf("添加 bob 项目成员失败: %v", err)
+	}
+	projMembers, err := projStore.AddMember(ctx, proj.ID, carol.Username, "translator")
+	if err != nil {
+		t.Fatalf("添加 carol 项目成员失败: %v", err)
+	}
+	avatarByUser := make(map[string]string, len(projMembers))
+	for _, m := range projMembers {
+		avatarByUser[m.Username] = m.AvatarURL
+	}
+	if avatarByUser[alice.Username] != "https://avatars.example.com/u/1-v2" ||
+		avatarByUser[bob.Username] != "https://avatars.githubusercontent.com/u/9001" ||
+		avatarByUser[carol.Username] != "https://example.com/carol-custom.png" {
+		t.Fatalf("项目成员头像解析异常: %+v", avatarByUser)
+	}
+
+	part := &model.Part{ProjectID: proj.ID, Slug: "core", Name: "Core", Namespace: "core", RepoURL: "https://github.com/example/core"}
+	if err := partStore.Create(ctx, part, "en_us"); err != nil {
+		t.Fatalf("创建部件失败: %v", err)
+	}
+	partMembers, err := partStore.AddPartMember(ctx, part.ID, bob.Username, "translator")
+	if err != nil || len(partMembers) != 1 || partMembers[0].AvatarURL != "https://avatars.githubusercontent.com/u/9001" {
+		t.Fatalf("部件成员 GitHub 头像回退异常: (%+v, %v)", partMembers, err)
+	}
+	langMembers, err := partStore.AddLanguageMember(ctx, part.ID, "en_us", alice.Username, "proofreader")
+	if err != nil || len(langMembers) != 1 || langMembers[0].AvatarURL != "https://avatars.example.com/u/1-v2" {
+		t.Fatalf("语言成员 GitHub 头像解析异常: (%+v, %v)", langMembers, err)
 	}
 
 	// 邮箱冲突应拒绝更新

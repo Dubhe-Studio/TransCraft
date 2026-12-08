@@ -180,9 +180,15 @@ onMounted(async () => {
         </a-dropdown>
 
         <a-dropdown trigger="hover">
-          <a-avatar :size="28" class="shell__avatar">
-            <img v-if="auth.user?.avatarUrl" :src="auth.user.avatarUrl" :alt="auth.user.displayName" />
-            <template v-else>{{ auth.user?.displayName?.charAt(0) ?? '?' }}</template>
+          <a-avatar
+            :key="auth.user?.avatarUrl || 'initial'"
+            :size="28"
+            :image-url="auth.user?.avatarUrl || undefined"
+            object-fit="cover"
+            class="shell__avatar"
+          >
+            {{ auth.user?.displayName?.charAt(0) ?? '?' }}
+            <template #error>{{ auth.user?.displayName?.charAt(0) ?? '?' }}</template>
           </a-avatar>
           <template #content>
             <a-doption

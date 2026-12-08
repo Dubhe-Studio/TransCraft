@@ -20,6 +20,7 @@ import {
   pollMockBindDeviceFlow,
   pollMockDeviceFlow,
   requestOrigin,
+  resolveAvatarUrl,
   startMockBindDeviceFlow,
   startMockBindOAuthAuthorize,
   startMockDeviceFlow,
@@ -567,11 +568,27 @@ const mockUsers: AdminUser[] = [
   { id: 5, username: 'carol', displayName: 'Carol', avatarUrl: '', role: 'user', primaryLanguage: 'ja_jp', secondaryLanguages: ['en_us'], email: 'carol@example.com', emailBound: true, hasPassword: true, github: null, createdAt: '2026-10-01T11:00:00+08:00' },
 ]
 
+const mockCustomAvatars = new Map<number, string>()
+
+function withResolvedAvatar<T extends UserProfile>(user: T): T {
+  const custom = mockCustomAvatars.get(user.id) ?? user.avatarUrl
+  return {
+    ...user,
+    avatarUrl: resolveAvatarUrl(custom, user.github),
+  }
+}
+
+function resolvedMemberAvatar(username: string, fallback: string): string {
+  const user = username === sessionUser.username ? sessionUser : mockUsers.find((u) => u.username === username)
+  if (!user) return fallback
+  return withResolvedAvatar(user).avatarUrl
+}
+
 function syncSessionUser(next: UserProfile): void {
-  sessionUser = next
-  const target = mockUsers.find((u) => u.id === next.id)
+  sessionUser = withResolvedAvatar(next)
+  const target = mockUsers.find((u) => u.id === sessionUser.id)
   if (target) {
-    Object.assign(target, next)
+    Object.assign(target, sessionUser)
   }
 }
 
@@ -840,7 +857,7 @@ async function route(
 
   if (req.method === 'GET' && path === '/api/users/me') {
     if (!requireAuth(req, res)) return
-    sendJson(res, 200, sessionUser)
+    sendJson(res, 200, withResolvedAvatar(sessionUser))
     return
   }
   if (req.method === 'PUT' && path === '/api/users/me') {
@@ -851,10 +868,11 @@ async function route(
       sendJson(res, 400, { message: '资料字段不完整' })
       return
     }
+    mockCustomAvatars.set(sessionUser.id, body.avatarUrl.trim())
     syncSessionUser({
       ...sessionUser,
       displayName: body.displayName,
-      avatarUrl: body.avatarUrl,
+      avatarUrl: body.avatarUrl.trim(),
       primaryLanguage: body.primaryLanguage,
       secondaryLanguages: body.secondaryLanguages as string[],
     })
@@ -971,7 +989,8 @@ async function route(
       sendJson(res, 400, { message: '请先绑定邮箱并设置登录密码后再解绑 GitHub，避免账号无法登录' })
       return
     }
-    syncSessionUser({ ...sessionUser, github: null })
+    const customAvatar = mockCustomAvatars.get(sessionUser.id) ?? ''
+    syncSessionUser({ ...sessionUser, github: null, avatarUrl: customAvatar })
     sendJson(res, 200, sessionUser)
     return
   }
@@ -980,7 +999,7 @@ async function route(
     if (!requireAuth(req, res)) return
     const q = queryParam(req, 'q').trim().toLowerCase()
     const list: UserOption[] = mockUsers
-      .map((u) => (u.username === sessionUser.username ? { ...u, ...sessionUser } : u))
+      .map((u) => withResolvedAvatar(u.username === sessionUser.username ? { ...u, ...sessionUser } : u))
       .filter((u) => !q || u.username.toLowerCase().includes(q) || u.displayName.toLowerCase().includes(q))
       .map((u) => ({
         username: u.username,
@@ -995,13 +1014,14 @@ async function route(
   if (req.method === 'GET' && userHomeMatch) {
     if (!requireAuth(req, res)) return
     const name = decodeURIComponent(userHomeMatch[1])
-    const base = name === sessionUser.username
+    const baseRaw = name === sessionUser.username
       ? sessionUser
       : mockUsers.find((u) => u.username === name)
-    if (!base) {
+    if (!baseRaw) {
       sendJson(res, 404, { message: '用户不存在' })
       return
     }
+    const base = withResolvedAvatar(baseRaw)
     const profile: UserPublicProfile = {
       username: base.username,
       displayName: base.displayName,
@@ -1293,7 +1313,11 @@ async function route(
   const membersMatch = /^\/api\/projects\/(\d+)\/members$/.exec(path)
   if (req.method === 'GET' && membersMatch) {
     if (!requireAuth(req, res)) return
-    sendJson(res, 200, members[Number(membersMatch[1])] ?? [])
+    const list = (members[Number(membersMatch[1])] ?? []).map((m) => ({
+      ...m,
+      avatarUrl: resolvedMemberAvatar(m.username, m.avatarUrl),
+    }))
+    sendJson(res, 200, list)
     return
   }
   if (req.method === 'POST' && membersMatch) {
@@ -1319,9 +1343,14 @@ async function route(
       sendJson(res, 409, { message: '该用户已是项目成员' })
       return
     }
-    list.push({ username: user.username, displayName: user.displayName, avatarUrl: user.avatarUrl, role })
+    list.push({
+      username: user.username,
+      displayName: user.displayName,
+      avatarUrl: resolvedMemberAvatar(user.username, user.avatarUrl),
+      role,
+    })
     members[projectId] = list
-    sendJson(res, 200, list)
+    sendJson(res, 200, list.map((m) => ({ ...m, avatarUrl: resolvedMemberAvatar(m.username, m.avatarUrl) })))
     return
   }
 
@@ -1586,7 +1615,11 @@ async function route(
       sendJson(res, 404, { message: '部件不存在' })
       return
     }
-    sendJson(res, 200, partMembers[Number(partMembersMatch[1])] ?? [])
+    const list = (partMembers[Number(partMembersMatch[1])] ?? []).map((m) => ({
+      ...m,
+      avatarUrl: resolvedMemberAvatar(m.username, m.avatarUrl),
+    }))
+    sendJson(res, 200, list)
     return
   }
   if (req.method === 'POST' && partMembersMatch) {
@@ -1617,9 +1650,14 @@ async function route(
       sendJson(res, 409, { message: '该用户已是部件成员' })
       return
     }
-    list.push({ username: user.username, displayName: user.displayName, avatarUrl: user.avatarUrl, role })
+    list.push({
+      username: user.username,
+      displayName: user.displayName,
+      avatarUrl: resolvedMemberAvatar(user.username, user.avatarUrl),
+      role,
+    })
     partMembers[partId] = list
-    sendJson(res, 200, list)
+    sendJson(res, 200, list.map((m) => ({ ...m, avatarUrl: resolvedMemberAvatar(m.username, m.avatarUrl) })))
     return
   }
 
@@ -1676,7 +1714,11 @@ async function route(
       sendJson(res, 404, { message: '部件不存在' })
       return
     }
-    sendJson(res, 200, languageMembers[`${langMembersMatch[1]}|${langMembersMatch[2]}`] ?? [])
+    const list = (languageMembers[`${langMembersMatch[1]}|${langMembersMatch[2]}`] ?? []).map((m) => ({
+      ...m,
+      avatarUrl: resolvedMemberAvatar(m.username, m.avatarUrl),
+    }))
+    sendJson(res, 200, list)
     return
   }
   if (req.method === 'POST' && langMembersMatch) {
@@ -1708,9 +1750,14 @@ async function route(
       sendJson(res, 409, { message: '该用户已是该语言成员' })
       return
     }
-    list.push({ username: user.username, displayName: user.displayName, avatarUrl: user.avatarUrl, role })
+    list.push({
+      username: user.username,
+      displayName: user.displayName,
+      avatarUrl: resolvedMemberAvatar(user.username, user.avatarUrl),
+      role,
+    })
     languageMembers[slotKey] = list
-    sendJson(res, 200, list)
+    sendJson(res, 200, list.map((m) => ({ ...m, avatarUrl: resolvedMemberAvatar(m.username, m.avatarUrl) })))
     return
   }
 
@@ -2069,7 +2116,7 @@ async function route(
 
   if (req.method === 'GET' && path === '/api/admin/users') {
     if (!requireAdmin(req, res)) return
-    const list = mockUsers.map((u) => (u.username === sessionUser.username ? { ...u, ...sessionUser } : u))
+    const list = mockUsers.map((u) => withResolvedAvatar(u.username === sessionUser.username ? { ...u, ...sessionUser } : u))
     sendJson(res, 200, list)
     return
   }

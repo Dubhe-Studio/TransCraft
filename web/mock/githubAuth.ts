@@ -17,6 +17,11 @@ import type {
 import { safeRedirectPath } from '../src/router/redirect.ts'
 
 export const DEFAULT_GITHUB_CLIENT_ID = 'Ov23liVqWMFuycFQKwaJ'
+export const MOCK_GITHUB_AVATAR_URL = 'https://avatars.githubusercontent.com/u/4242'
+
+export function resolveAvatarUrl(avatarUrl: string, github: { avatarUrl: string } | null): string {
+  return avatarUrl.trim() || github?.avatarUrl || ''
+}
 
 interface DeviceSession {
   polls: number
@@ -94,7 +99,7 @@ function toUserProfile(account: AdminUser): UserProfile {
     hasPassword: account.hasPassword,
     github: account.github,
     displayName: account.displayName,
-    avatarUrl: account.avatarUrl,
+    avatarUrl: resolveAvatarUrl(account.avatarUrl, account.github),
     role: account.role,
     primaryLanguage: account.primaryLanguage,
     secondaryLanguages: account.secondaryLanguages,
@@ -106,7 +111,7 @@ function provisionGitHubLogin(mockUsers: AdminUser[], demoToken: string): LoginR
   let account: AdminUser
   if (existing) {
     if (!existing.github) {
-      existing.github = { externalId: '4242', login: 'octocat' }
+      existing.github = { externalId: '4242', login: 'octocat', avatarUrl: MOCK_GITHUB_AVATAR_URL }
     }
     account = existing
   } else {
@@ -115,11 +120,11 @@ function provisionGitHubLogin(mockUsers: AdminUser[], demoToken: string): LoginR
       id: nextId,
       username: 'octocat',
       displayName: 'GitHub Octocat',
-      avatarUrl: '',
+      avatarUrl: MOCK_GITHUB_AVATAR_URL,
       email: '4242+octocat@users.noreply.github.com',
       emailBound: false,
       hasPassword: false,
-      github: { externalId: '4242', login: 'octocat' },
+      github: { externalId: '4242', login: 'octocat', avatarUrl: MOCK_GITHUB_AVATAR_URL },
       role: 'user',
       primaryLanguage: 'zh_cn',
       secondaryLanguages: ['en_us'],
@@ -220,9 +225,11 @@ export function pollMockBindDeviceFlow(
   if (conflict) {
     return { status: 409, error: '该 GitHub 账号已绑定到其他站内账号' }
   }
+  const github = { externalId: '4242', login: 'octocat', avatarUrl: MOCK_GITHUB_AVATAR_URL }
   const updated: UserProfile = {
     ...currentUser,
-    github: { externalId: '4242', login: 'octocat' },
+    github,
+    avatarUrl: resolveAvatarUrl(currentUser.avatarUrl, github),
   }
   onBind(updated)
   return { data: { status: 'authorized', user: updated } }
@@ -297,9 +304,11 @@ export function completeMockOAuthCallback(
     if (conflict) {
       return { status: 409, error: '该 GitHub 账号已绑定到其他站内账号' }
     }
+    const github = { externalId: '4242', login: 'octocat', avatarUrl: MOCK_GITHUB_AVATAR_URL }
     const updated: UserProfile = {
       ...sessionUser,
-      github: { externalId: '4242', login: 'octocat' },
+      github,
+      avatarUrl: resolveAvatarUrl(sessionUser.avatarUrl, github),
     }
     onBind(updated)
     return {

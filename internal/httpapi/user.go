@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"strings"
 
@@ -10,6 +11,7 @@ import (
 
 	"transcraft/internal/auth"
 	"transcraft/internal/language"
+	"transcraft/internal/model"
 	"transcraft/internal/store"
 )
 
@@ -235,6 +237,23 @@ func (d *Deps) SearchUsers(ctx context.Context, c *app.RequestContext) {
 		handleDomainError(c, "检索站内用户", err)
 		return
 	}
+	missingIDs := make([]uint64, 0)
+	for _, item := range list {
+		if strings.TrimSpace(item.AvatarURL) == "" {
+			missingIDs = append(missingIDs, item.ID)
+		}
+	}
+	ghByUser := make(map[uint64]model.UserIdentity, len(missingIDs))
+	if len(missingIDs) > 0 {
+		idents, idErr := d.Users.ListIdentitiesByUserIDs(ctx, missingIDs, "github")
+		if idErr != nil {
+			handleDomainError(c, "检索用户绑定身份", idErr)
+			return
+		}
+		for _, ident := range idents {
+			ghByUser[ident.UserID] = ident
+		}
+	}
 	type userOption struct {
 		Username    string `json:"username"`
 		DisplayName string `json:"displayName"`
@@ -242,10 +261,11 @@ func (d *Deps) SearchUsers(ctx context.Context, c *app.RequestContext) {
 	}
 	out := make([]userOption, 0, len(list))
 	for _, item := range list {
+		gh := ghByUser[item.ID]
 		out = append(out, userOption{
 			Username:    item.Username,
 			DisplayName: item.DisplayName,
-			AvatarURL:   item.AvatarURL,
+			AvatarURL:   model.ResolveAvatarURL(item.AvatarURL, gh.ExternalID, gh.ExternalAvatarURL),
 		})
 	}
 	c.JSON(consts.StatusOK, out)
@@ -257,6 +277,17 @@ func (d *Deps) PublicProfile(ctx context.Context, c *app.RequestContext) {
 	if err != nil {
 		handleDomainError(c, "读取用户公开主页", err)
 		return
+	}
+	avatarURL := strings.TrimSpace(user.AvatarURL)
+	if avatarURL == "" {
+		ident, idErr := d.Users.FindIdentityByUser(ctx, user.ID, "github")
+		if idErr != nil && !errors.Is(idErr, store.ErrNotFound) {
+			handleDomainError(c, "读取用户绑定身份", idErr)
+			return
+		}
+		if ident != nil {
+			avatarURL = model.GitHubAvatarURL(ident.ExternalID, ident.ExternalAvatarURL)
+		}
 	}
 	secondary := []string(user.SecondaryLanguages)
 	if secondary == nil {
@@ -283,7 +314,7 @@ func (d *Deps) PublicProfile(ctx context.Context, c *app.RequestContext) {
 	}{
 		Username:           user.Username,
 		DisplayName:        user.DisplayName,
-		AvatarURL:          user.AvatarURL,
+		AvatarURL:          avatarURL,
 		PrimaryLanguage:    user.PrimaryLanguage,
 		SecondaryLanguages: secondary,
 		Followed:           followedOut,

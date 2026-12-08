@@ -57,8 +57,14 @@ watch(username, () => {
 
       <template v-else-if="profile">
         <div class="user-home__card">
-          <a-avatar :size="64" :image-url="profile.avatarUrl || undefined">
+          <a-avatar
+            :key="profile.avatarUrl || 'initial'"
+            :size="64"
+            :image-url="profile.avatarUrl || undefined"
+            object-fit="cover"
+          >
             {{ profile.displayName.slice(0, 1) }}
+            <template #error>{{ profile.displayName.slice(0, 1) }}</template>
           </a-avatar>
           <div>
             <a-typography-title :heading="5" style="margin: 0">

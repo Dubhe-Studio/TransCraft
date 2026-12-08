@@ -627,3 +627,123 @@ func TestWeblateMigratorSuggestionWarningRetryAndOverwrite(t *testing.T) {
 	}
 }
 
+func TestWeblateMigratorSkipsSystemAndBotUsers(t *testing.T) {
+	ctx := context.Background()
+	weblateServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Weblate-Version", "2026.11.2")
+		switch r.URL.EscapedPath() {
+		case "/api/projects/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"count": 1,
+				"results": []map[string]any{
+					{"slug": "demo", "name": "Demo", "source_language": "en_US"},
+				},
+			})
+		case "/api/components/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"count": 1,
+				"results": []map[string]any{
+					{"slug": "core", "name": "Core", "project": "demo", "source_language": "en_US"},
+				},
+			})
+		case "/api/users/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"count": 10,
+				"results": []map[string]any{
+					{"username": "anonymous", "full_name": "Anonymous", "email": "noreply@weblate.org", "is_active": false, "is_bot": false},
+					{"username": "weblate:commit", "full_name": "Background commit", "email": "noreply-weblate-commit@weblate.org", "is_active": true, "is_bot": true},
+					{"username": "webhook:github", "full_name": "GitHub webhook", "email": "noreply-webhook-github@weblate.org", "is_active": true, "is_bot": true},
+					{"username": "weblate:screenshots", "full_name": "Screenshots from repository", "email": "noreply-weblate-screenshots@weblate.org", "is_active": true, "is_bot": false},
+					{"username": "mt:openai", "full_name": "OpenAI", "email": "noreply-mt-openai@weblate.org", "is_bot": true},
+					{"username": "project-token-bot", "full_name": "CI Token", "email": "ci@example.com", "is_active": true, "is_bot": true},
+					{"username": "deleted-user", "full_name": "Deleted", "email": "old@example.com", "is_active": false, "is_bot": false},
+					{"username": "admin", "full_name": "Weblate Admin", "email": "gugle@anvilcraft.dev", "is_active": true, "is_bot": false},
+					{"username": "BOTXue", "full_name": "GeT_RiGhT_D", "email": "botxue@example.com", "is_active": true, "is_bot": false},
+					{"username": "legacy-user", "full_name": "Legacy Translator", "email": "legacy@example.com"},
+				},
+			})
+		case "/api/components/demo/core/translations/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"language_code": "en_US", "total": 1},
+				},
+			})
+		case "/api/translations/demo/core/en_US/units/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"context": "hello", "source": "Hello", "target": "Hello", "approved": true},
+				},
+			})
+		case "/api/suggestions/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer weblateServer.Close()
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试 SQLite 失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("迁移失败: %v", err)
+	}
+
+	users := store.NewUserStore(db)
+	projects := store.NewProjectStore(db)
+	parts := store.NewPartStore(db)
+	trans := store.NewTranslationStore(db)
+	tasks := store.NewMigrationTaskStore(db)
+
+	actor := &model.User{Username: "owner", Email: "owner@example.com", PasswordHash: "h", DisplayName: "Owner", Role: "owner"}
+	if err := users.Create(ctx, actor); err != nil {
+		t.Fatalf("创建执行者失败: %v", err)
+	}
+
+	migrator := NewMigrator(NewHTTPWeblateClient(), users, projects, parts, trans, tasks)
+	task, err := migrator.Start(ctx, actor, StartInput{
+		BaseURL:                   weblateServer.URL,
+		APIToken:                  "tok",
+		Components:                []string{"demo/core"},
+		IncludeApproved:           true,
+		IncludeSuggestions:        false,
+		IncludeUsers:              true,
+		PreferWeblateTranslations: true,
+		ConflictPolicy:            "skip",
+	})
+	if err != nil {
+		t.Fatalf("启动迁移失败: %v", err)
+	}
+	migrator.Wait()
+
+	finished, err := migrator.GetByID(ctx, task.ID)
+	if err != nil || finished.Status != "completed" {
+		t.Fatalf("迁移任务未完成: (%+v, %v)", finished, err)
+	}
+	if finished.ImportedUsers != 3 {
+		t.Fatalf("期望仅导入 3 名真实用户（admin、BOTXue、legacy-user），got %d", finished.ImportedUsers)
+	}
+
+	for _, skippedName := range []string{
+		"anonymous",
+		"weblate:commit",
+		"webhook:github",
+		"weblate:screenshots",
+		"mt:openai",
+		"project-token-bot",
+		"deleted-user",
+	} {
+		if _, err := users.FindByUsername(ctx, skippedName); err == nil {
+			t.Fatalf("不应导入系统、机器人或停用账号 %q", skippedName)
+		}
+	}
+	for _, keptName := range []string{"admin", "BOTXue", "legacy-user"} {
+		if _, err := users.FindByUsername(ctx, keptName); err != nil {
+			t.Fatalf("真实用户 %q 未导入: %v", keptName, err)
+		}
+	}
+}
+
+

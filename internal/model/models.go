@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -74,12 +76,32 @@ type User struct {
 
 // UserIdentity 维护站内用户与外部身份提供商（如 GitHub）的绑定关系；同一用户在同一提供商下仅允许绑定一个外部账号。
 type UserIdentity struct {
-	ID            uint64 `gorm:"primaryKey;autoIncrement"`
-	UserID        uint64 `gorm:"uniqueIndex:idx_user_provider;not null"`
-	Provider      string `gorm:"size:32;uniqueIndex:idx_provider_external;uniqueIndex:idx_user_provider;not null"`
-	ExternalID    string `gorm:"size:128;uniqueIndex:idx_provider_external;not null"`
-	ExternalLogin string `gorm:"size:128;not null"`
-	CreatedAt     time.Time
+	ID                uint64 `gorm:"primaryKey;autoIncrement"`
+	UserID            uint64 `gorm:"uniqueIndex:idx_user_provider;not null"`
+	Provider          string `gorm:"size:32;uniqueIndex:idx_provider_external;uniqueIndex:idx_user_provider;not null"`
+	ExternalID        string `gorm:"size:128;uniqueIndex:idx_provider_external;not null"`
+	ExternalLogin     string `gorm:"size:128;not null"`
+	ExternalAvatarURL string `gorm:"size:512;not null;default:''"`
+	CreatedAt         time.Time
+}
+
+// GitHubAvatarURL 返回绑定记录对应的 GitHub 头像地址；旧数据尚未保存头像链接时回退到 GitHub 按用户编号提供的头像入口。
+func GitHubAvatarURL(externalID, externalAvatarURL string) string {
+	if trimmed := strings.TrimSpace(externalAvatarURL); trimmed != "" {
+		return trimmed
+	}
+	if id := strings.TrimSpace(externalID); id != "" {
+		return "https://avatars.githubusercontent.com/u/" + url.PathEscape(id)
+	}
+	return ""
+}
+
+// ResolveAvatarURL 解析最终对外展示的用户头像地址：优先采用用户自定义头像，留空时回退至已绑定的 GitHub 头像。
+func ResolveAvatarURL(customAvatarURL, githubExternalID, githubAvatarURL string) string {
+	if trimmed := strings.TrimSpace(customAvatarURL); trimmed != "" {
+		return trimmed
+	}
+	return GitHubAvatarURL(githubExternalID, githubAvatarURL)
 }
 
 // InviteCode 表示管理员签发的注册邀请码，UsedBy 非空时代表已被消耗。

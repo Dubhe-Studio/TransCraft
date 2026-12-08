@@ -921,3 +921,146 @@ func TestPhase1AdminSMTPConfigHTTP(t *testing.T) {
 		t.Fatalf("clearPassword 清空密码失败: %d %s", status, clearedBody)
 	}
 }
+
+func TestGitHubAvatarEndpoints(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试库失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("表迁移失败: %v", err)
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-avatar-http",
+				"user_code":        "AVHT-1234",
+				"verification_uri": "https://github.com/login/device",
+				"expires_in":       900,
+				"interval":         1,
+			})
+		case "/login/oauth/access_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "ghu_http_avatar"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         5566,
+				"login":      "http-octo",
+				"name":       "HTTP Octo",
+				"avatar_url": "https://avatars.example.com/u/5566",
+			})
+		case "/user/emails":
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ghServer.Close)
+
+	cipher, _ := secret.NewAESGCMCipher("http-avatar-test-key")
+	users := store.NewUserStore(db)
+	admin := store.NewAdminStore(db)
+	sessions := auth.NewRedisSessionStore(rdb)
+	capture := &testCodeCapture{}
+	authenticator := auth.NewAuthenticator(users, admin, sessions, capture, cipher, auth.NewGitHubClient(ghServer.URL, ghServer.URL), time.Hour)
+	srv := NewServer("127.0.0.1:0", &Deps{
+		Users:     users,
+		Admin:     admin,
+		Auth:      authenticator,
+		PublicURL: "http://127.0.0.1:8080",
+	})
+
+	_, _ = doJSONRequest(t, srv, "POST", "/api/auth/email-code", "", map[string]string{"email": "avataruser@example.com"})
+	status, regBody := doJSONRequest(t, srv, "POST", "/api/auth/register", "", map[string]string{
+		"username": "avataruser", "email": "avataruser@example.com", "password": "pass1234", "emailCode": capture.code,
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("注册测试用户失败: %d %s", status, regBody)
+	}
+	var login auth.LoginResult
+	_ = json.Unmarshal(regBody, &login)
+
+	_, _ = doJSONRequest(t, srv, "PUT", "/api/admin/github-auth", login.Token, map[string]any{
+		"enabled": true, "clientId": auth.DefaultGitHubClientID,
+	})
+	_, _ = doJSONRequest(t, srv, "POST", "/api/users/me/github/device/start", login.Token, nil)
+	status, bindBody := doJSONRequest(t, srv, "POST", "/api/users/me/github/device/poll", login.Token, map[string]string{
+		"deviceCode": "dev-avatar-http",
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("绑定 GitHub 失败: %d %s", status, bindBody)
+	}
+
+	// GET /api/users/me、GET /api/users 与 GET /api/users/:username 均应直接返回 GitHub 头像
+	status, meBody := doJSONRequest(t, srv, "GET", "/api/users/me", login.Token, nil)
+	if status != consts.StatusOK {
+		t.Fatalf("GET /api/users/me 失败: %d %s", status, meBody)
+	}
+	var meView auth.UserView
+	_ = json.Unmarshal(meBody, &meView)
+	if meView.AvatarURL != "https://avatars.example.com/u/5566" || meView.GitHub == nil || meView.GitHub.AvatarURL != "https://avatars.example.com/u/5566" {
+		t.Fatalf("GET /api/users/me 应回退 GitHub 头像: %+v", meView)
+	}
+
+	status, searchBody := doJSONRequest(t, srv, "GET", "/api/users?q=avataruser", login.Token, nil)
+	if status != consts.StatusOK {
+		t.Fatalf("GET /api/users 失败: %d %s", status, searchBody)
+	}
+	var searchList []struct {
+		Username  string `json:"username"`
+		AvatarURL string `json:"avatarUrl"`
+	}
+	_ = json.Unmarshal(searchBody, &searchList)
+	if len(searchList) != 1 || searchList[0].AvatarURL != "https://avatars.example.com/u/5566" {
+		t.Fatalf("GET /api/users 未返回 GitHub 头像: %+v", searchList)
+	}
+
+	status, pubBody := doJSONRequest(t, srv, "GET", "/api/users/avataruser", login.Token, nil)
+	if status != consts.StatusOK {
+		t.Fatalf("GET /api/users/avataruser 失败: %d %s", status, pubBody)
+	}
+	var pubView struct {
+		AvatarURL string `json:"avatarUrl"`
+	}
+	_ = json.Unmarshal(pubBody, &pubView)
+	if pubView.AvatarURL != "https://avatars.example.com/u/5566" {
+		t.Fatalf("公开主页未返回 GitHub 头像: %+v", pubView)
+	}
+
+	// 自定义头像可覆盖 GitHub 头像，清空后自动恢复 GitHub 头像
+	status, customResp := doJSONRequest(t, srv, "PUT", "/api/users/me", login.Token, map[string]any{
+		"displayName":        "Avatar User",
+		"avatarUrl":          "https://cdn.example.com/override.png",
+		"primaryLanguage":    "zh_cn",
+		"secondaryLanguages": []string{},
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("设置自定义头像失败: %d %s", status, customResp)
+	}
+	var customView auth.UserView
+	_ = json.Unmarshal(customResp, &customView)
+	if customView.AvatarURL != "https://cdn.example.com/override.png" {
+		t.Fatalf("自定义头像覆盖未生效: %+v", customView)
+	}
+
+	status, clearedResp := doJSONRequest(t, srv, "PUT", "/api/users/me", login.Token, map[string]any{
+		"displayName":        "Avatar User",
+		"avatarUrl":          "",
+		"primaryLanguage":    "zh_cn",
+		"secondaryLanguages": []string{},
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("清空自定义头像失败: %d %s", status, clearedResp)
+	}
+	var restoredView auth.UserView
+	_ = json.Unmarshal(clearedResp, &restoredView)
+	if restoredView.AvatarURL != "https://avatars.example.com/u/5566" {
+		t.Fatalf("清空自定义头像后应恢复 GitHub 头像: %+v", restoredView)
+	}
+}
+

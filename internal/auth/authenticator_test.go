@@ -682,3 +682,121 @@ func TestBidirectionalBindingEdgeCases(t *testing.T) {
 	}
 }
 
+func TestGitHubAvatarResolutionAndSync(t *testing.T) {
+	ctx := context.Background()
+	var currentAvatar atomic.Value
+	currentAvatar.Store("https://avatars.example.com/u/7001?v=1")
+
+	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-avatar",
+				"user_code":        "AVTR-0001",
+				"verification_uri": "https://github.com/login/device",
+				"expires_in":       900,
+				"interval":         1,
+			})
+		case "/login/oauth/access_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "ghu_avatar"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         7001,
+				"login":      "avatar-octo",
+				"name":       "Avatar Octo",
+				"avatar_url": currentAvatar.Load().(string),
+			})
+		case "/user/emails":
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGH.Close()
+
+	authSvc, sender, _ := setupAuthTestEnv(t, NewGitHubClient(mockGH.URL, mockGH.URL))
+	users := authSvc.users
+	origin := "http://127.0.0.1:8080"
+	if _, err := authSvc.UpdateGitHubAdminConfig(ctx, GitHubConfigUpdate{
+		Enabled:  true,
+		ClientID: DefaultGitHubClientID,
+	}, origin); err != nil {
+		t.Fatalf("启用 GitHub 登录失败: %v", err)
+	}
+
+	// 1. 邮箱注册且未设置头像的用户绑定 GitHub 后，UserView 与 GitHubBindingView 均应带出 GitHub 头像
+	_ = authSvc.SendEmailCode(ctx, "gugle@example.com")
+	reg, err := authSvc.Register(ctx, RegisterInput{
+		Username: "gugle", Email: "gugle@example.com", Password: "password1", EmailCode: sender.lastCode,
+	})
+	if err != nil {
+		t.Fatalf("注册 gugle 失败: %v", err)
+	}
+	devStart, err := authSvc.StartBindGitHubDeviceFlow(ctx, reg.User.ID)
+	if err != nil {
+		t.Fatalf("启动设备绑定失败: %v", err)
+	}
+	bound, err := authSvc.PollBindGitHubDeviceFlow(ctx, reg.User.ID, devStart.DeviceCode)
+	if err != nil || bound.User == nil || bound.User.GitHub == nil {
+		t.Fatalf("设备绑定失败: (%+v, %v)", bound, err)
+	}
+	if bound.User.AvatarURL != "https://avatars.example.com/u/7001?v=1" ||
+		bound.User.GitHub.AvatarURL != "https://avatars.example.com/u/7001?v=1" {
+		t.Fatalf("绑定后未返回 GitHub 头像: %+v", bound.User)
+	}
+
+	// 2. GitHub 头像变更后再次登录，应自动刷新绑定记录中的外部头像
+	currentAvatar.Store("https://avatars.example.com/u/7001?v=2")
+	loginStart, _ := authSvc.StartGitHubDeviceFlow(ctx)
+	relogin, err := authSvc.PollGitHubDeviceFlow(ctx, loginStart.DeviceCode)
+	if err != nil || relogin.Login == nil {
+		t.Fatalf("GitHub 重新登录失败: (%+v, %v)", relogin, err)
+	}
+	if relogin.Login.User.AvatarURL != "https://avatars.example.com/u/7001?v=2" ||
+		relogin.Login.User.GitHub.AvatarURL != "https://avatars.example.com/u/7001?v=2" {
+		t.Fatalf("重新登录后未同步刷新 GitHub 头像: %+v", relogin.Login.User)
+	}
+
+	// 3. 历史绑定记录无 ExternalAvatarURL 时，BuildUserView 与 BuildUserViews 均应回退至 GitHub 官方 ID 头像地址
+	legacyUser := &model.User{Username: "legacy-gh", Email: "legacy@example.com", PasswordHash: "h", DisplayName: "Legacy"}
+	if err := users.CreateWithIdentity(ctx, legacyUser, &model.UserIdentity{
+		Provider:      "github",
+		ExternalID:    "8088",
+		ExternalLogin: "legacy-octo",
+	}); err != nil {
+		t.Fatalf("创建旧版绑定用户失败: %v", err)
+	}
+	legacyView, err := authSvc.BuildUserView(ctx, legacyUser)
+	if err != nil || legacyView.AvatarURL != "https://avatars.githubusercontent.com/u/8088" || legacyView.GitHub == nil || legacyView.GitHub.AvatarURL != "https://avatars.githubusercontent.com/u/8088" {
+		t.Fatalf("旧版绑定记录 BuildUserView 回退异常: (%+v, %v)", legacyView, err)
+	}
+	allViews, err := authSvc.BuildUserViews(ctx, []model.User{*legacyUser})
+	if err != nil || len(allViews) != 1 || allViews[0].AvatarURL != "https://avatars.githubusercontent.com/u/8088" {
+		t.Fatalf("旧版绑定记录 BuildUserViews 回退异常: (%+v, %v)", allViews, err)
+	}
+
+	// 4. 若用户主动设置自定义头像，自定义头像优先于 GitHub 头像；解绑 GitHub 后无自定义头像应回落为空
+	if _, err := users.UpdateProfile(ctx, legacyUser.ID, store.ProfilePatch{
+		DisplayName:        legacyUser.DisplayName,
+		AvatarURL:          "https://cdn.example.com/custom.png",
+		PrimaryLanguage:    "zh_cn",
+		SecondaryLanguages: []string{},
+	}); err != nil {
+		t.Fatalf("设置自定义头像失败: %v", err)
+	}
+	updatedLegacy, err := users.FindByID(ctx, legacyUser.ID)
+	if err != nil {
+		t.Fatalf("读取更新后用户失败: %v", err)
+	}
+	customView, err := authSvc.BuildUserView(ctx, updatedLegacy)
+	if err != nil || customView.AvatarURL != "https://cdn.example.com/custom.png" || customView.GitHub.AvatarURL != "https://avatars.githubusercontent.com/u/8088" {
+		t.Fatalf("自定义头像覆盖逻辑异常: (%+v, %v)", customView, err)
+	}
+	unboundView, err := authSvc.UnbindGitHub(ctx, reg.User.ID)
+	if err != nil || unboundView.GitHub != nil || unboundView.AvatarURL != "" {
+		t.Fatalf("无自定义头像的用户解绑 GitHub 后头像应清空: (%+v, %v)", unboundView, err)
+	}
+}
+
+

@@ -3,6 +3,7 @@ export type UserRole = 'admin' | 'owner' | 'user'
 export interface GitHubBinding {
   externalId: string
   login: string
+  avatarUrl: string
 }
 
 export interface UserProfile {

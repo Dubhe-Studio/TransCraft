@@ -198,9 +198,37 @@ func (s *gormUserStore) ListIdentitiesByProvider(ctx context.Context, provider s
 	return identities, nil
 }
 
+func (s *gormUserStore) ListIdentitiesByUserIDs(ctx context.Context, userIDs []uint64, provider string) ([]model.UserIdentity, error) {
+	if len(userIDs) == 0 {
+		return []model.UserIdentity{}, nil
+	}
+	identities := make([]model.UserIdentity, 0, len(userIDs))
+	if err := s.db.WithContext(ctx).Where("provider = ? AND user_id IN ?", provider, userIDs).Find(&identities).Error; err != nil {
+		return nil, err
+	}
+	return identities, nil
+}
+
 func (s *gormUserStore) LinkIdentity(ctx context.Context, identity *model.UserIdentity) error {
 	if err := s.db.WithContext(ctx).Create(identity).Error; err != nil {
 		return translateError(err)
+	}
+	return nil
+}
+
+func (s *gormUserStore) UpdateIdentity(ctx context.Context, userID uint64, provider, externalLogin, externalAvatarURL string) error {
+	res := s.db.WithContext(ctx).
+		Model(&model.UserIdentity{}).
+		Where("user_id = ? AND provider = ?", userID, provider).
+		Updates(map[string]any{
+			"external_login":      externalLogin,
+			"external_avatar_url": externalAvatarURL,
+		})
+	if res.Error != nil {
+		return translateError(res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return ErrNotFound
 	}
 	return nil
 }

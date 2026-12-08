@@ -699,6 +699,33 @@ func (m *Migrator) runTask(
 	persist()
 }
 
+func isWeblateSystemEmail(email string) bool {
+	lower := strings.ToLower(strings.TrimSpace(email))
+	if lower == "noreply@weblate.org" {
+		return true
+	}
+	return strings.HasSuffix(lower, "@weblate.org") &&
+		(strings.HasPrefix(lower, "noreply-") || strings.HasPrefix(lower, "noreply+"))
+}
+
+func isSystemOrBotWeblateUser(u WeblateUser) bool {
+	if u.IsBot {
+		return true
+	}
+	if u.IsActive != nil && !*u.IsActive {
+		return true
+	}
+	username := strings.TrimSpace(u.Username)
+	if strings.EqualFold(username, "anonymous") {
+		return true
+	}
+	// Weblate 人类用户名不支持冒号；带冒号的命名空间账号（如 weblate:commit、webhook:github、mt:openai）均为内置或插件机器人
+	if strings.Contains(username, ":") {
+		return true
+	}
+	return isWeblateSystemEmail(u.Email)
+}
+
 func (m *Migrator) importUsers(ctx context.Context, baseURL, apiToken string) (int, error) {
 	remoteUsers, err := m.client.ListUsers(ctx, baseURL, apiToken)
 	if err != nil {
@@ -706,12 +733,17 @@ func (m *Migrator) importUsers(ctx context.Context, baseURL, apiToken string) (i
 	}
 	imported := 0
 	for _, ru := range remoteUsers {
+		if isSystemOrBotWeblateUser(ru) {
+			continue
+		}
 		username := strings.TrimSpace(ru.Username)
 		if username == "" || len(username) > 64 {
 			continue
 		}
 		if _, fErr := m.users.FindByUsername(ctx, username); fErr == nil {
 			continue
+		} else if !errors.Is(fErr, store.ErrNotFound) {
+			return imported, fErr
 		}
 		email := strings.ToLower(strings.TrimSpace(ru.Email))
 		if email == "" || len(email) > 255 {
@@ -719,11 +751,14 @@ func (m *Migrator) importUsers(ctx context.Context, baseURL, apiToken string) (i
 		}
 		if _, eErr := m.users.FindByEmail(ctx, email); eErr == nil {
 			continue
+		} else if !errors.Is(eErr, store.ErrNotFound) {
+			return imported, eErr
 		}
 		display := strings.TrimSpace(ru.FullName)
 		if display == "" {
 			display = username
 		}
+		display = truncateUTF8(display, 128)
 		// 迁入用户不携带旧口令哈希，强制通过后续重设或第三方登录激活
 		if err := m.users.Create(ctx, &model.User{
 			Username:           username,
