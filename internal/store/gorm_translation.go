@@ -150,15 +150,28 @@ func (s *gormTranslationStore) UpsertSyncedTranslations(ctx context.Context, par
 			item := items[i]
 			if cur, exists := existingByKey[item.EntryKey]; exists {
 				if cur.Dirty {
+					// 若 Git 远端已存在相同译文，清除冗余待推送标记（校验 dirty/target_text 防止并发误清）；有实质差异则继续保留本地修改
+					if cur.TargetText == item.TargetText {
+						if err := tx.Model(&model.Translation{}).
+							Where("id = ? AND dirty = ? AND target_text = ?", cur.ID, true, item.TargetText).
+							Updates(map[string]any{
+								"approved": cur.Approved || item.Approved,
+								"dirty":    false,
+							}).Error; err != nil {
+							return err
+						}
+					}
 					continue
 				}
-				if err := tx.Model(&model.Translation{}).Where("id = ?", cur.ID).Updates(map[string]any{
-					"target_text":      item.TargetText,
-					"approved":         item.Approved,
-					"dirty":            false,
-					"updated_by":       item.UpdatedBy,
-					"updated_by_email": item.UpdatedByEmail,
-				}).Error; err != nil {
+				if err := tx.Model(&model.Translation{}).
+					Where("id = ? AND dirty = ?", cur.ID, false).
+					Updates(map[string]any{
+						"target_text":      item.TargetText,
+						"approved":         item.Approved,
+						"dirty":            false,
+						"updated_by":       item.UpdatedBy,
+						"updated_by_email": item.UpdatedByEmail,
+					}).Error; err != nil {
 					return err
 				}
 				continue
@@ -192,17 +205,27 @@ func (s *gormTranslationStore) UpsertSyncedTranslation(ctx context.Context, item
 			return err
 		}
 		if err == nil {
-			// 本地存在尚未推送到 Git 的修改时保留本地译文，避免拉取覆盖译者工作成果
+			// 本地存在尚未推送到 Git 的修改时保留本地译文；若文本与远端一致则按 CAS 条件清除冗余 dirty 标记
 			if existing.Dirty {
+				if existing.TargetText == item.TargetText {
+					return tx.Model(&model.Translation{}).
+						Where("id = ? AND dirty = ? AND target_text = ?", existing.ID, true, item.TargetText).
+						Updates(map[string]any{
+							"approved": existing.Approved || item.Approved,
+							"dirty":    false,
+						}).Error
+				}
 				return nil
 			}
-			return tx.Model(&model.Translation{}).Where("id = ?", existing.ID).Updates(map[string]any{
-				"target_text":      item.TargetText,
-				"approved":         item.Approved,
-				"dirty":            false,
-				"updated_by":       item.UpdatedBy,
-				"updated_by_email": item.UpdatedByEmail,
-			}).Error
+			return tx.Model(&model.Translation{}).
+				Where("id = ? AND dirty = ?", existing.ID, false).
+				Updates(map[string]any{
+					"target_text":      item.TargetText,
+					"approved":         item.Approved,
+					"dirty":            false,
+					"updated_by":       item.UpdatedBy,
+					"updated_by_email": item.UpdatedByEmail,
+				}).Error
 		}
 		item.Dirty = false
 		return tx.Create(item).Error
@@ -253,6 +276,10 @@ func (s *gormTranslationStore) ImportTranslations(
 				continue
 			}
 			cur, hasCur := existingByKey[src.EntryKey]
+			if hasCur && cur.TargetText == incoming {
+				skipped++
+				continue
+			}
 			if hasCur && cur.TargetText != "" && !overwrite {
 				skipped++
 				continue

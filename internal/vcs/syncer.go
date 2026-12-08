@@ -442,9 +442,8 @@ func (s *PartSyncer) PullPart(ctx context.Context, partID uint64) (*SyncResult, 
 	if err != nil {
 		return failAndSave(err)
 	}
-	if _, exists := langFiles[proj.ReferenceLanguage]; !exists {
-		langFiles[proj.ReferenceLanguage] = templateFile
-	}
+	// 模板路径始终优先于文件掩码，避免 fileMask 下存在同名参考语言文件时读取错误源词条
+	langFiles[proj.ReferenceLanguage] = templateFile
 
 	importedStrings := 0
 	for langCode, absPath := range langFiles {
@@ -505,7 +504,73 @@ func (s *PartSyncer) PullPart(ctx context.Context, partID uint64) (*SyncResult, 
 	}, nil
 }
 
-// PushPart 将本地待推送译文按模板键序写出、生成提交并推送至原仓库或 Fork 分支创建 Pull Request。
+func resolveLanguageFilePath(fileMask, templatePath, namespace, referenceLang, langCode string) string {
+	if langCode == referenceLang && strings.TrimSpace(templatePath) != "" {
+		return ResolveMaskPath(templatePath, namespace, referenceLang)
+	}
+	return ResolveMaskPath(fileMask, namespace, langCode)
+}
+
+func mergeDirtyIntoExistingJSON(
+	existingItems []translation.KeyValue,
+	dirtyByKey map[string]model.Translation,
+	sources []model.SourceEntry,
+) (merged []translation.KeyValue, changedRows []model.Translation, fileChanged bool) {
+	merged = make([]translation.KeyValue, 0, len(existingItems)+len(dirtyByKey))
+	handledDirty := make(map[string]bool, len(dirtyByKey))
+
+	for _, item := range existingItems {
+		if row, isDirty := dirtyByKey[item.Key]; isDirty {
+			handledDirty[item.Key] = true
+			if row.TargetText == "" {
+				fileChanged = true
+				changedRows = append(changedRows, row)
+				continue
+			}
+			if row.TargetText != item.Value {
+				merged = append(merged, translation.KeyValue{Key: item.Key, Value: row.TargetText})
+				fileChanged = true
+				changedRows = append(changedRows, row)
+				continue
+			}
+			merged = append(merged, item)
+			continue
+		}
+		merged = append(merged, item)
+	}
+
+	for _, src := range sources {
+		if handledDirty[src.EntryKey] {
+			continue
+		}
+		row, isDirty := dirtyByKey[src.EntryKey]
+		if !isDirty || row.TargetText == "" {
+			continue
+		}
+		handledDirty[src.EntryKey] = true
+		merged = append(merged, translation.KeyValue{Key: src.EntryKey, Value: row.TargetText})
+		fileChanged = true
+		changedRows = append(changedRows, row)
+	}
+
+	extraAddedKeys := make([]string, 0)
+	for key, row := range dirtyByKey {
+		if handledDirty[key] || row.TargetText == "" {
+			continue
+		}
+		extraAddedKeys = append(extraAddedKeys, key)
+	}
+	sort.Strings(extraAddedKeys)
+	for _, key := range extraAddedKeys {
+		row := dirtyByKey[key]
+		merged = append(merged, translation.KeyValue{Key: key, Value: row.TargetText})
+		fileChanged = true
+		changedRows = append(changedRows, row)
+	}
+	return merged, changedRows, fileChanged
+}
+
+// PushPart 将存在实际差异的待推送译文原位写入对应语言或模板文件（新增词条追加末尾并保留文件格式），无实质改动时仅清理冗余脏标记，有改动时生成提交并推送至原仓库或 Fork 分支创建 Pull Request。
 func (s *PartSyncer) PushPart(ctx context.Context, partID uint64, actor *model.User) (*SyncResult, error) {
 	unlock, err := s.lockPart(ctx, partID)
 	if err != nil {
@@ -576,42 +641,93 @@ func (s *PartSyncer) PushPart(ctx context.Context, partID uint64, actor *model.U
 		return failAndSave(err)
 	}
 
-	dirtyLangSet := make(map[string]bool)
+	dirtyByLang := make(map[string][]model.Translation)
 	dirtyTargets := make([]store.DirtyTranslationTarget, 0, len(dirtyRows))
-	coAuthorSet := make(map[string]bool)
-	var coAuthors []string
 	for _, r := range dirtyRows {
-		dirtyLangSet[r.LanguageCode] = true
+		dirtyByLang[r.LanguageCode] = append(dirtyByLang[r.LanguageCode], r)
 		dirtyTargets = append(dirtyTargets, store.DirtyTranslationTarget{
 			ID:         r.ID,
 			TargetText: r.TargetText,
 		})
-		cleanName := sanitizeTrailerField(r.UpdatedBy)
-		cleanEmail := sanitizeTrailerField(r.UpdatedByEmail)
-		if cleanName != "" && cleanEmail != "" {
-			line := fmt.Sprintf("Co-authored-by: %s <%s>", cleanName, cleanEmail)
-			if !coAuthorSet[line] {
-				coAuthorSet[line] = true
-				coAuthors = append(coAuthors, line)
-			}
+	}
+
+	candidateLangs := make([]string, 0, len(dirtyByLang))
+	for code := range dirtyByLang {
+		candidateLangs = append(candidateLangs, code)
+	}
+	sort.Strings(candidateLangs)
+
+	fileMask, templatePath, namespace := s.effectivePaths(proj, part)
+	templateFormat := translation.DefaultFlatJSONFormat()
+	tplRel := ResolveMaskPath(templatePath, namespace, proj.ReferenceLanguage)
+	absTpl, tplPathErr := ResolveSafeWorkPath(workDir, tplRel)
+	if tplPathErr != nil {
+		return failAndSave(tplPathErr)
+	}
+	tplBytes, readTplErr := os.ReadFile(absTpl)
+	if readTplErr != nil {
+		if !errors.Is(readTplErr, os.ErrNotExist) {
+			return failAndSave(fmt.Errorf("读取模板文件 %s 失败: %w", tplRel, readTplErr))
 		}
+	} else {
+		templateFormat = translation.DetectFlatJSONFormat(tplBytes)
 	}
-	sort.Strings(coAuthors)
 
-	touchedLangs := make([]string, 0, len(dirtyLangSet))
-	for code := range dirtyLangSet {
-		touchedLangs = append(touchedLangs, code)
-	}
-	sort.Strings(touchedLangs)
-
-	fileMask, _, namespace := s.effectivePaths(proj, part)
 	pushedFiles := 0
-	for _, langCode := range touchedLangs {
-		relSlash := ResolveMaskPath(fileMask, namespace, langCode)
+	actualTouchedLangs := make([]string, 0, len(candidateLangs))
+	actualChangedRows := make([]model.Translation, 0)
+	for _, langCode := range candidateLangs {
+		relSlash := resolveLanguageFilePath(fileMask, templatePath, namespace, proj.ReferenceLanguage, langCode)
 		absFile, pathErr := ResolveSafeWorkPath(workDir, relSlash)
 		if pathErr != nil {
 			return failAndSave(pathErr)
 		}
+
+		existingBytes, readErr := os.ReadFile(absFile)
+		if readErr == nil {
+			existingItems, parseErr := translation.ParseFlatJSON(existingBytes)
+			if parseErr != nil {
+				return failAndSave(fmt.Errorf("解析语言文件 %s 失败: %w", relSlash, parseErr))
+			}
+			dirtyByKey := make(map[string]model.Translation, len(dirtyByLang[langCode]))
+			for _, r := range dirtyByLang[langCode] {
+				dirtyByKey[r.EntryKey] = r
+			}
+			mergedItems, changedRows, fileChanged := mergeDirtyIntoExistingJSON(existingItems, dirtyByKey, sources)
+			if !fileChanged {
+				continue
+			}
+			fileFormat := translation.DetectFlatJSONFormat(existingBytes)
+			if len(existingItems) == 0 {
+				fileFormat.Indent = templateFormat.Indent
+			}
+			encoded, eErr := translation.EncodeFlatJSONWithFormat(mergedItems, fileFormat)
+			if eErr != nil {
+				return failAndSave(eErr)
+			}
+			if wErr := os.WriteFile(absFile, encoded, 0o644); wErr != nil {
+				return failAndSave(fmt.Errorf("写入语言文件 %s 失败: %w", relSlash, wErr))
+			}
+			pushedFiles++
+			actualTouchedLangs = append(actualTouchedLangs, langCode)
+			actualChangedRows = append(actualChangedRows, changedRows...)
+			continue
+		}
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return failAndSave(fmt.Errorf("读取语言文件 %s 失败: %w", relSlash, readErr))
+		}
+
+		hasNonEmptyDirty := false
+		for _, r := range dirtyByLang[langCode] {
+			if r.TargetText != "" {
+				hasNonEmptyDirty = true
+				break
+			}
+		}
+		if !hasNonEmptyDirty {
+			continue
+		}
+
 		dbTrans, lErr := s.trans.ListTranslations(ctx, part.ID, langCode)
 		if lErr != nil {
 			return failAndSave(lErr)
@@ -621,6 +737,9 @@ func (s *PartSyncer) PushPart(ctx context.Context, partID uint64, actor *model.U
 			if t.TargetText != "" {
 				byKey[t.EntryKey] = t.TargetText
 			}
+		}
+		if len(byKey) == 0 {
+			continue
 		}
 
 		items := make([]translation.KeyValue, 0, len(byKey))
@@ -642,7 +761,7 @@ func (s *PartSyncer) PushPart(ctx context.Context, partID uint64, actor *model.U
 			items = append(items, translation.KeyValue{Key: k, Value: byKey[k]})
 		}
 
-		encoded, eErr := translation.EncodeFlatJSON(items)
+		encoded, eErr := translation.EncodeFlatJSONWithFormat(items, templateFormat)
 		if eErr != nil {
 			return failAndSave(eErr)
 		}
@@ -653,26 +772,78 @@ func (s *PartSyncer) PushPart(ctx context.Context, partID uint64, actor *model.U
 			return failAndSave(fmt.Errorf("写入语言文件 %s 失败: %w", relSlash, wErr))
 		}
 		pushedFiles++
+		actualTouchedLangs = append(actualTouchedLangs, langCode)
+		for _, r := range dirtyByLang[langCode] {
+			if r.TargetText != "" {
+				actualChangedRows = append(actualChangedRows, r)
+			}
+		}
 	}
 
-	changed, err := s.git.HasChanges(ctx, workDir)
-	if err != nil {
-		return failAndSave(err)
+	changed := false
+	if pushedFiles > 0 {
+		var hasErr error
+		changed, hasErr = s.git.HasChanges(ctx, workDir)
+		if hasErr != nil {
+			return failAndSave(hasErr)
+		}
 	}
-	if changed {
-		title := fmt.Sprintf("chore(l10n): update %s translations (%s)", part.Slug, strings.Join(touchedLangs, ", "))
-		var msgBuilder strings.Builder
-		msgBuilder.WriteString(title)
-		if actor != nil && actor.Username != "" {
-			msgBuilder.WriteString(fmt.Sprintf("\n\nTriggered by %s via TransCraft.", sanitizeTrailerField(actor.Username)))
-		}
-		for _, line := range coAuthors {
-			msgBuilder.WriteByte('\n')
-			msgBuilder.WriteString(line)
-		}
-		if _, cErr := s.git.CommitAll(ctx, workDir, siteMeta.authorName, siteMeta.authorEmail, msgBuilder.String()); cErr != nil {
+	if pushedFiles == 0 || !changed {
+		commit, cErr := s.git.HeadCommit(ctx, workDir)
+		if cErr != nil {
 			return failAndSave(cErr)
 		}
+		if clrErr := s.trans.ClearDirty(ctx, part.ID, dirtyTargets); clrErr != nil {
+			return nil, clrErr
+		}
+		if upErr := s.parts.UpdateSyncState(ctx, part.ID, commit, "synced", "", part.PullRequestURL, part.PullRequestNumber); upErr != nil {
+			return nil, upErr
+		}
+		updatedPart, fErr := s.parts.FindByID(ctx, part.ID)
+		if fErr != nil {
+			return nil, fErr
+		}
+		status, stErr := s.buildStatus(ctx, proj, updatedPart)
+		if stErr != nil {
+			return nil, stErr
+		}
+		return &SyncResult{
+			Commit:            commit,
+			Languages:         0,
+			PushedFiles:       0,
+			PullRequestURL:    part.PullRequestURL,
+			PullRequestNumber: part.PullRequestNumber,
+			Status:            status,
+		}, nil
+	}
+
+	coAuthorSet := make(map[string]bool)
+	var coAuthors []string
+	for _, r := range actualChangedRows {
+		cleanName := sanitizeTrailerField(r.UpdatedBy)
+		cleanEmail := sanitizeTrailerField(r.UpdatedByEmail)
+		if cleanName != "" && cleanEmail != "" {
+			line := fmt.Sprintf("Co-authored-by: %s <%s>", cleanName, cleanEmail)
+			if !coAuthorSet[line] {
+				coAuthorSet[line] = true
+				coAuthors = append(coAuthors, line)
+			}
+		}
+	}
+	sort.Strings(coAuthors)
+
+	title := fmt.Sprintf("chore(l10n): update %s translations (%s)", part.Slug, strings.Join(actualTouchedLangs, ", "))
+	var msgBuilder strings.Builder
+	msgBuilder.WriteString(title)
+	if actor != nil && actor.Username != "" {
+		msgBuilder.WriteString(fmt.Sprintf("\n\nTriggered by %s via TransCraft.", sanitizeTrailerField(actor.Username)))
+	}
+	for _, line := range coAuthors {
+		msgBuilder.WriteByte('\n')
+		msgBuilder.WriteString(line)
+	}
+	if _, cErr := s.git.CommitAll(ctx, workDir, siteMeta.authorName, siteMeta.authorEmail, msgBuilder.String()); cErr != nil {
+		return failAndSave(cErr)
 	}
 
 	prURL := part.PullRequestURL
@@ -707,7 +878,7 @@ func (s *PartSyncer) PushPart(ctx context.Context, partID uint64, actor *model.U
 						Head:  validTargetBranch,
 						Base:  branch,
 						Title: fmt.Sprintf("Update %s (%s) translations via TransCraft", proj.Name, part.Name),
-						Body:  fmt.Sprintf("Automated translation synchronization for `%s/%s` (%s).", proj.Slug, part.Slug, strings.Join(touchedLangs, ", ")),
+						Body:  fmt.Sprintf("Automated translation synchronization for `%s/%s` (%s).", proj.Slug, part.Slug, strings.Join(actualTouchedLangs, ", ")),
 					})
 					if prErr != nil {
 						return failAndSave(prErr)
@@ -760,7 +931,7 @@ func (s *PartSyncer) PushPart(ctx context.Context, partID uint64, actor *model.U
 						Head:  fmt.Sprintf("%s:%s", forkOwner, validTargetBranch),
 						Base:  branch,
 						Title: fmt.Sprintf("Update %s (%s) translations via TransCraft", proj.Name, part.Name),
-						Body:  fmt.Sprintf("Automated translation synchronization for `%s/%s` (%s).", proj.Slug, part.Slug, strings.Join(touchedLangs, ", ")),
+						Body:  fmt.Sprintf("Automated translation synchronization for `%s/%s` (%s).", proj.Slug, part.Slug, strings.Join(actualTouchedLangs, ", ")),
 					})
 					if prErr != nil {
 						return failAndSave(prErr)
@@ -795,7 +966,7 @@ func (s *PartSyncer) PushPart(ctx context.Context, partID uint64, actor *model.U
 	}
 	return &SyncResult{
 		Commit:            commit,
-		Languages:         len(touchedLangs),
+		Languages:         len(actualTouchedLangs),
 		PushedFiles:       pushedFiles,
 		PullRequestURL:    prURL,
 		PullRequestNumber: prNumber,

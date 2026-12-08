@@ -84,15 +84,83 @@ func encodeJSONString(buf *bytes.Buffer, s string) error {
 	return nil
 }
 
-// EncodeFlatJSON 按传入顺序将键值对格式化为带 2 空格缩进的 UTF-8 平铺 JSON。
-func EncodeFlatJSON(items []KeyValue) ([]byte, error) {
-	if len(items) == 0 {
-		return []byte("{}\n"), nil
+// FlatJSONFormat 描述平铺 JSON 语言文件的缩进、换行符、末尾换行与 UTF-8 BOM 样式。
+type FlatJSONFormat struct {
+	Indent          string
+	LineEnding      string
+	TrailingNewline bool
+	HasBOM          bool
+}
+
+// DefaultFlatJSONFormat 返回默认的 2 空格缩进、LF 换行、带末尾换行且无 BOM 的平铺 JSON 格式配置。
+func DefaultFlatJSONFormat() FlatJSONFormat {
+	return FlatJSONFormat{
+		Indent:          "  ",
+		LineEnding:      "\n",
+		TrailingNewline: true,
+		HasBOM:          false,
+	}
+}
+
+// DetectFlatJSONFormat 从原始平铺 JSON 字节流中探测缩进、换行符、末尾换行与 UTF-8 BOM 样式。
+func DetectFlatJSONFormat(raw []byte) FlatJSONFormat {
+	format := DefaultFlatJSONFormat()
+	bom := []byte{0xEF, 0xBB, 0xBF}
+	content := raw
+	if bytes.HasPrefix(content, bom) {
+		format.HasBOM = true
+		content = bytes.TrimPrefix(content, bom)
+	}
+	if len(content) == 0 {
+		return format
+	}
+	if bytes.Contains(content, []byte("\r\n")) {
+		format.LineEnding = "\r\n"
+	} else {
+		format.LineEnding = "\n"
+	}
+	format.TrailingNewline = bytes.HasSuffix(content, []byte("\n"))
+
+	for _, line := range bytes.Split(content, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(line) == 0 {
+			continue
+		}
+		trimmed := bytes.TrimLeft(line, " \t")
+		if len(trimmed) > 0 && trimmed[0] == '"' {
+			indent := string(line[:len(line)-len(trimmed)])
+			if indent != "" {
+				format.Indent = indent
+			}
+			break
+		}
+	}
+	return format
+}
+
+// EncodeFlatJSONWithFormat 按传入顺序与指定格式将键值对编码为平铺 JSON 字节流。
+func EncodeFlatJSONWithFormat(items []KeyValue, format FlatJSONFormat) ([]byte, error) {
+	if format.Indent == "" {
+		format.Indent = "  "
+	}
+	if format.LineEnding == "" {
+		format.LineEnding = "\n"
 	}
 	var buf bytes.Buffer
-	buf.WriteString("{\n")
+	if format.HasBOM {
+		buf.Write([]byte{0xEF, 0xBB, 0xBF})
+	}
+	if len(items) == 0 {
+		buf.WriteString("{}")
+		if format.TrailingNewline {
+			buf.WriteString(format.LineEnding)
+		}
+		return buf.Bytes(), nil
+	}
+	buf.WriteByte('{')
+	buf.WriteString(format.LineEnding)
 	for i, item := range items {
-		buf.WriteString("  ")
+		buf.WriteString(format.Indent)
 		if err := encodeJSONString(&buf, item.Key); err != nil {
 			return nil, err
 		}
@@ -103,8 +171,16 @@ func EncodeFlatJSON(items []KeyValue) ([]byte, error) {
 		if i < len(items)-1 {
 			buf.WriteByte(',')
 		}
-		buf.WriteByte('\n')
+		buf.WriteString(format.LineEnding)
 	}
-	buf.WriteString("}\n")
+	buf.WriteByte('}')
+	if format.TrailingNewline {
+		buf.WriteString(format.LineEnding)
+	}
 	return buf.Bytes(), nil
+}
+
+// EncodeFlatJSON 按传入顺序将键值对格式化为带 2 空格缩进的 UTF-8 平铺 JSON。
+func EncodeFlatJSON(items []KeyValue) ([]byte, error) {
+	return EncodeFlatJSONWithFormat(items, DefaultFlatJSONFormat())
 }

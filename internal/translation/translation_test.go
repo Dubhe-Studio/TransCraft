@@ -109,4 +109,98 @@ func TestTranslationEngineLifecycle(t *testing.T) {
 	if err != nil || len(entries) != 2 || !entries[1].Approved || entries[1].SuggestionCount != 0 {
 		t.Fatalf("采纳建议后条目状态异常: %+v err=%v", entries, err)
 	}
+
+	// 将已同步项置为 clean 后再以相同文本 overwrite 导入：应全部跳过且不重标 dirty/重置 approved
+	if err := trans.UpsertSyncedTranslation(ctx, &model.Translation{
+		PartID: part.ID, LanguageCode: "zh_cn", EntryKey: "item.gear", TargetText: "黄铜齿轮", Approved: true, UpdatedBy: "git",
+	}); err != nil {
+		t.Fatalf("置 clean 失败: %v", err)
+	}
+	sameRes, err := engine.ImportFlatJSON(ctx, owner, part.ID, "zh_cn", map[string]string{
+		"item.gear": "黄铜齿轮",
+	}, []string{"item.gear"}, true)
+	if err != nil || sameRes.Imported != 0 || sameRes.Skipped != 1 {
+		t.Fatalf("相同文本覆盖导入应被跳过而不产生新改动，got (%+v, %v)", sameRes, err)
+	}
+	dirtyList, err := trans.ListDirtyTranslations(ctx, part.ID)
+	if err != nil {
+		t.Fatalf("查询脏列表失败: %v", err)
+	}
+	for _, d := range dirtyList {
+		if d.LanguageCode == "zh_cn" && d.EntryKey == "item.gear" {
+			t.Fatalf("相同文本覆盖导入不应标记 zh_cn/item.gear 为 dirty: %+v", d)
+		}
+	}
+	zhAfterSameImport, err := trans.ListTranslations(ctx, part.ID, "zh_cn")
+	if err != nil {
+		t.Fatalf("查询 zh_cn 译文失败: %v", err)
+	}
+	for _, r := range zhAfterSameImport {
+		if r.EntryKey == "item.gear" && !r.Approved {
+			t.Fatalf("相同文本覆盖导入不应重置已批准状态: %+v", r)
+		}
+	}
+}
+
+func TestFlatJSONFormatDetectionAndPreservation(t *testing.T) {
+	cases := []struct {
+		name            string
+		raw             string
+		wantIndent      string
+		wantLineEnding  string
+		wantTrailing    bool
+		wantBOM         bool
+	}{
+		{
+			name:           "4_spaces_crlf_no_trailing",
+			raw:            "{\r\n    \"b\": \"Beta\",\r\n    \"a\": \"Alpha\"\r\n}",
+			wantIndent:     "    ",
+			wantLineEnding: "\r\n",
+			wantTrailing:   false,
+			wantBOM:        false,
+		},
+		{
+			name:           "tab_indent_bom_lf_trailing",
+			raw:            "\xef\xbb\xbf{\n\t\"k1\": \"V1\",\n\t\"k2\": \"V2\"\n}\n",
+			wantIndent:     "\t",
+			wantLineEnding: "\n",
+			wantTrailing:   true,
+			wantBOM:        true,
+		},
+		{
+			name:           "empty_object_crlf_trailing",
+			raw:            "{}\r\n",
+			wantIndent:     "  ",
+			wantLineEnding: "\r\n",
+			wantTrailing:   true,
+			wantBOM:        false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fmtSpec := DetectFlatJSONFormat([]byte(tc.raw))
+			if fmtSpec.Indent != tc.wantIndent || fmtSpec.LineEnding != tc.wantLineEnding ||
+				fmtSpec.TrailingNewline != tc.wantTrailing || fmtSpec.HasBOM != tc.wantBOM {
+				t.Fatalf("格式识别异常: got %+v, want indent=%q le=%q trailing=%v bom=%v",
+					fmtSpec, tc.wantIndent, tc.wantLineEnding, tc.wantTrailing, tc.wantBOM)
+			}
+			parsed, err := ParseFlatJSON([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("ParseFlatJSON 失败: %v", err)
+			}
+			reEncoded, err := EncodeFlatJSONWithFormat(parsed, fmtSpec)
+			if err != nil {
+				t.Fatalf("EncodeFlatJSONWithFormat 失败: %v", err)
+			}
+			if string(reEncoded) != tc.raw {
+				t.Fatalf("按识别格式重新编码后应与原字节完全一致:\ngot:  %q\nwant: %q", string(reEncoded), tc.raw)
+			}
+		})
+	}
+
+	emptyNoNL, err := EncodeFlatJSONWithFormat(nil, FlatJSONFormat{Indent: "  ", LineEnding: "\n", TrailingNewline: false, HasBOM: false})
+	if err != nil || string(emptyNoNL) != "{}" {
+		t.Fatalf("空对象无末尾换行编码异常: %q, err=%v", string(emptyNoNL), err)
+	}
 }

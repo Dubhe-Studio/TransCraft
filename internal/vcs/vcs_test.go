@@ -739,3 +739,253 @@ func TestPushBehaviorMatrixAndAutoFork(t *testing.T) {
 	}
 }
 
+func TestSyncTemplateIsolationOrderPreservationAndNoOpPush(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	bareDir := filepath.Join(tmp, "anvil-upstream.git")
+	seedDir := filepath.Join(tmp, "anvil-seed")
+	execGitTest(t, "", "init", "--bare", "-b", "main", bareDir)
+	execGitTest(t, "", "clone", bareDir, seedDir)
+	execGitTest(t, seedDir, "checkout", "-B", "main")
+
+	genDir := filepath.Join(seedDir, "src", "generated", "resources", "assets", "anvilcraft", "lang")
+	mainDir := filepath.Join(seedDir, "src", "main", "resources", "assets", "anvilcraft", "lang")
+	if err := os.MkdirAll(genDir, 0o755); err != nil {
+		t.Fatalf("创建 generated 目录失败: %v", err)
+	}
+	if err := os.MkdirAll(mainDir, 0o755); err != nil {
+		t.Fatalf("创建 main 目录失败: %v", err)
+	}
+
+	// 1. 模板位于 generated/en_us.json，而 main/ 下故意放置同名干扰文件验证 PullPart 不被遮蔽且 PushPart 不写副本
+	tplRaw := "{\n  \"item.b\": \"Item B\",\n  \"item.a\": \"Item A\",\n  \"item.c\": \"Item C\"\n}\n"
+	decoyEnRaw := "{\n  \"item.decoy\": \"Should Not Be Used\"\n}\n"
+	// zh_cn 使用 4 空格缩进 + CRLF + 非字母原序 + 头部额外历史词条 legacy.extra
+	zhInitialRaw := "{\r\n    \"legacy.extra\": \"历史额外词条\",\r\n    \"item.c\": \"旧丙\",\r\n    \"item.a\": \"甲\",\r\n    \"trailing.extra\": \"尾部额外词条\"\r\n}\r\n"
+	deInitialRaw := "{\n  \"item.a\": \"Gegenstand A\"\n}\n"
+	frInitialRaw := "{\n  \"item.a\": \"Objet A\"\n}\n"
+
+	for relPath, body := range map[string]string{
+		filepath.Join(genDir, "en_us.json"):   tplRaw,
+		filepath.Join(mainDir, "en_us.json"):  decoyEnRaw,
+		filepath.Join(mainDir, "zh_cn.json"):  zhInitialRaw,
+		filepath.Join(mainDir, "de_de.json"):  deInitialRaw,
+		filepath.Join(mainDir, "fr_fr.json"):  frInitialRaw,
+	} {
+		if err := os.WriteFile(relPath, []byte(body), 0o644); err != nil {
+			t.Fatalf("写测试文件 %s 失败: %v", relPath, err)
+		}
+	}
+	execGitTest(t, seedDir, "add", "-A")
+	execGitTest(t, seedDir, "-c", "user.name=Seed", "-c", "user.email=seed@example.com", "commit", "-m", "initial layout")
+	execGitTest(t, seedDir, "push", "-u", "origin", "main")
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试库失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("迁移失败: %v", err)
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	cipher, _ := secret.NewAESGCMCipher("vcs-isolation-key")
+	users := store.NewUserStore(db)
+	admin := store.NewAdminStore(db)
+	projects := store.NewProjectStore(db)
+	parts := store.NewPartStore(db)
+	trans := store.NewTranslationStore(db)
+
+	actor := &model.User{Username: "alice", Email: "alice@example.com", PasswordHash: "h", DisplayName: "Alice"}
+	noopUser := &model.User{Username: "bob", Email: "bob@example.com", PasswordHash: "h", DisplayName: "Bob"}
+	_ = users.Create(ctx, actor)
+	_ = users.Create(ctx, noopUser)
+
+	proj := &model.Project{
+		Slug:              "anvilcraft",
+		Name:              "AnvilCraft",
+		Namespace:         "anvilcraft",
+		FileMask:          "src/main/resources/assets/<namespace>/lang/*.json",
+		TemplatePath:      "src/generated/resources/assets/<namespace>/lang/en_us.json",
+		ReferenceLanguage: "en_us",
+		CreatedBy:         actor.Username,
+	}
+	_ = projects.Create(ctx, proj, actor.ID)
+	part := &model.Part{
+		ProjectID: proj.ID,
+		Slug:      "core",
+		Name:      "Core",
+		Namespace: "anvilcraft",
+		RepoURL:   bareDir,
+		Branch:    "main",
+	}
+	_ = parts.Create(ctx, part, proj.ReferenceLanguage)
+
+	// 跟踪 EnsurePullRequest 是否被误触发
+	var prHostCalls int
+	prHostServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prHostCalls++
+		http.Error(w, "unexpected PR host call", http.StatusInternalServerError)
+	}))
+	defer prHostServer.Close()
+
+	syncer := NewPartSyncer(
+		projects, parts, trans, cipher, rdb, NewCommandGitRunner(), nil,
+		SyncerOptions{
+			Admin:           admin,
+			WorkspaceDir:    filepath.Join(tmp, "work"),
+			AuthorName:      "Bot",
+			AuthorEmail:     "bot@example.com",
+			SiteGitHubToken: "tok",
+			AllowLocalRepo:  true,
+		},
+	)
+
+	// 场景 A：存在同名干扰 main/en_us.json 时，PullPart 必须优先读取 generated/en_us.json
+	pullRes, err := syncer.PullPart(ctx, part.ID)
+	if err != nil {
+		t.Fatalf("PullPart 失败: %v", err)
+	}
+	if pullRes.Entries != 3 {
+		t.Fatalf("期望读取模板 3 条源词条，got %d", pullRes.Entries)
+	}
+	enDBRows, _ := trans.ListTranslations(ctx, part.ID, "en_us")
+	if len(enDBRows) != 3 {
+		t.Fatalf("参考语言应来自 templatePath 的 3 条词条，got %+v", enDBRows)
+	}
+
+	// 删除 main/en_us.json 以检验 PushPart 对参考语言只更新 templatePath，绝不在 fileMask 下新建副本
+	if err := os.Remove(filepath.Join(mainDir, "en_us.json")); err != nil {
+		t.Fatalf("移除干扰 en_us.json 失败: %v", err)
+	}
+	execGitTest(t, seedDir, "add", "-A")
+	execGitTest(t, seedDir, "-c", "user.name=Seed", "-c", "user.email=seed@example.com", "commit", "-m", "remove stray main en_us")
+	execGitTest(t, seedDir, "push", "origin", "main")
+	if _, err := syncer.PullPart(ctx, part.ID); err != nil {
+		t.Fatalf("移除干扰文件后 PullPart 失败: %v", err)
+	}
+
+	// 场景 B：PullPart 遇到本地 dirty 且与 Git 远端文本完全一致时清除 dirty，有真实差异的保留 dirty
+	_ = trans.UpsertTranslation(ctx, &model.Translation{
+		PartID: part.ID, LanguageCode: "de_de", EntryKey: "item.a", TargetText: "Gegenstand A",
+		Approved: false, Dirty: true, UpdatedBy: noopUser.Username, UpdatedByEmail: noopUser.Email,
+	})
+	_ = trans.UpsertTranslation(ctx, &model.Translation{
+		PartID: part.ID, LanguageCode: "fr_fr", EntryKey: "item.a", TargetText: "Objet A (modifie)",
+		Approved: false, Dirty: true, UpdatedBy: actor.Username, UpdatedByEmail: actor.Email,
+	})
+	if _, err := syncer.PullPart(ctx, part.ID); err != nil {
+		t.Fatalf("测试清脏的 PullPart 失败: %v", err)
+	}
+	dirtyAfterPull, _ := trans.ListDirtyTranslations(ctx, part.ID)
+	if len(dirtyAfterPull) != 1 || dirtyAfterPull[0].LanguageCode != "fr_fr" {
+		t.Fatalf("PullPart 应清除文本相同 de_de 的 dirty 标记并仅保留 fr_fr，got %+v", dirtyAfterPull)
+	}
+
+	// 恢复 fr_fr 为 clean，随后测试场景 C（原有键序格式保留 + 部分语言真实变动 + en_us 写入 templatePath）
+	_ = trans.ClearDirty(ctx, part.ID, []store.DirtyTranslationTarget{{ID: dirtyAfterPull[0].ID, TargetText: dirtyAfterPull[0].TargetText}})
+	// 同时在远端新增一条非脏上游改动（item.a 改为 "甲（上游更新）"），验证 PushPart 不会用 DB 旧缓存覆盖上游非脏行
+	zhUpstreamRaw := "{\r\n    \"legacy.extra\": \"历史额外词条\",\r\n    \"item.c\": \"旧丙\",\r\n    \"item.a\": \"甲（上游更新）\",\r\n    \"trailing.extra\": \"尾部额外词条\"\r\n}\r\n"
+	if err := os.WriteFile(filepath.Join(mainDir, "zh_cn.json"), []byte(zhUpstreamRaw), 0o644); err != nil {
+		t.Fatalf("写入上游 zh_cn.json 失败: %v", err)
+	}
+	execGitTest(t, seedDir, "add", "-A")
+	execGitTest(t, seedDir, "-c", "user.name=Upstream", "-c", "user.email=up@example.com", "commit", "-m", "upstream zh edit")
+	execGitTest(t, seedDir, "push", "origin", "main")
+
+	// de_de 和 fr_fr 与远端完全一致却被标脏（bob），仅 zh_cn（修改 item.c 并新增 item.b）及 en_us（修改 item.b）存在实质改动（alice）
+	_ = trans.UpsertTranslation(ctx, &model.Translation{
+		PartID: part.ID, LanguageCode: "de_de", EntryKey: "item.a", TargetText: "Gegenstand A",
+		Dirty: true, UpdatedBy: noopUser.Username, UpdatedByEmail: noopUser.Email,
+	})
+	_ = trans.UpsertTranslation(ctx, &model.Translation{
+		PartID: part.ID, LanguageCode: "fr_fr", EntryKey: "item.a", TargetText: "Objet A",
+		Dirty: true, UpdatedBy: noopUser.Username, UpdatedByEmail: noopUser.Email,
+	})
+	_ = trans.UpsertTranslation(ctx, &model.Translation{
+		PartID: part.ID, LanguageCode: "zh_cn", EntryKey: "item.c", TargetText: "新丙",
+		Dirty: true, UpdatedBy: actor.Username, UpdatedByEmail: actor.Email,
+	})
+	_ = trans.UpsertTranslation(ctx, &model.Translation{
+		PartID: part.ID, LanguageCode: "zh_cn", EntryKey: "item.b", TargetText: "乙",
+		Dirty: true, UpdatedBy: actor.Username, UpdatedByEmail: actor.Email,
+	})
+	_ = trans.UpsertTranslation(ctx, &model.Translation{
+		PartID: part.ID, LanguageCode: "en_us", EntryKey: "item.b", TargetText: "Item B Revised",
+		Dirty: true, UpdatedBy: actor.Username, UpdatedByEmail: actor.Email,
+	})
+
+	pushPartialRes, err := syncer.PushPart(ctx, part.ID, actor)
+	if err != nil {
+		t.Fatalf("PushPart 失败: %v", err)
+	}
+	if pushPartialRes.PushedFiles != 2 || pushPartialRes.Languages != 2 || pushPartialRes.Status.PendingTranslations != 0 {
+		t.Fatalf("期望仅推送 en_us 与 zh_cn 两个实际改动文件且清空脏标记，got %+v", pushPartialRes)
+	}
+
+	execGitTest(t, seedDir, "pull", "origin", "main")
+	if _, statErr := os.Stat(filepath.Join(mainDir, "en_us.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("PushPart 不得在 fileMask 下创建 en_us.json 副本，statErr=%v", statErr)
+	}
+	gotGenEn, err := os.ReadFile(filepath.Join(genDir, "en_us.json"))
+	if err != nil {
+		t.Fatalf("读取 templatePath 失败: %v", err)
+	}
+	wantGenEn := "{\n  \"item.b\": \"Item B Revised\",\n  \"item.a\": \"Item A\",\n  \"item.c\": \"Item C\"\n}\n"
+	if string(gotGenEn) != wantGenEn {
+		t.Fatalf("templatePath 应保持原顺序且原位更新 item.b:\ngot:  %q\nwant: %q", string(gotGenEn), wantGenEn)
+	}
+	gotZhBytes, err := os.ReadFile(filepath.Join(mainDir, "zh_cn.json"))
+	if err != nil {
+		t.Fatalf("读取 zh_cn.json 失败: %v", err)
+	}
+	wantZh := "{\r\n    \"legacy.extra\": \"历史额外词条\",\r\n    \"item.c\": \"新丙\",\r\n    \"item.a\": \"甲（上游更新）\",\r\n    \"trailing.extra\": \"尾部额外词条\",\r\n    \"item.b\": \"乙\"\r\n}\r\n"
+	if string(gotZhBytes) != wantZh {
+		t.Fatalf("zh_cn.json 未完整保留 4 空格缩进、CRLF、原键序与上游非脏改动:\ngot:  %q\nwant: %q", string(gotZhBytes), wantZh)
+	}
+	commitMsg := execGitTest(t, seedDir, "log", "-1", "--pretty=%B")
+	if !strings.Contains(commitMsg, "(en_us, zh_cn)") || strings.Contains(commitMsg, "de_de") || strings.Contains(commitMsg, "fr_fr") {
+		t.Fatalf("提交标题应仅包含实际改动的语言，got: %s", commitMsg)
+	}
+	if !strings.Contains(commitMsg, "alice@example.com") || strings.Contains(commitMsg, "bob@example.com") {
+		t.Fatalf("Co-authored-by 不应包含无实质改动语言的编辑者 bob，got: %s", commitMsg)
+	}
+
+	// 场景 D：所有标脏语言均与 Git 远端完全一致时，在 PR 模式下也不得生成提交、push 或调用 PR Host
+	_ = db.Model(&model.Part{}).Where("id = ?", part.ID).Updates(map[string]any{
+		"push_mode":    PushModePR,
+		"pr_fork_mode": PRForkModeSameRepo,
+	}).Error
+	prSyncer := NewPartSyncer(
+		projects, parts, trans, cipher, rdb, NewCommandGitRunner(), NewHTTPPullRequestHost(prHostServer.URL),
+		SyncerOptions{
+			Admin:           admin,
+			WorkspaceDir:    filepath.Join(tmp, "work"),
+			AuthorName:      "Bot",
+			AuthorEmail:     "bot@example.com",
+			SiteGitHubToken: "tok",
+			AllowLocalRepo:  true,
+		},
+	)
+	_ = trans.UpsertTranslation(ctx, &model.Translation{
+		PartID: part.ID, LanguageCode: "de_de", EntryKey: "item.a", TargetText: "Gegenstand A",
+		Dirty: true, UpdatedBy: noopUser.Username, UpdatedByEmail: noopUser.Email,
+	})
+	_ = trans.UpsertTranslation(ctx, &model.Translation{
+		PartID: part.ID, LanguageCode: "en_us", EntryKey: "item.a", TargetText: "Item A",
+		Dirty: true, UpdatedBy: noopUser.Username, UpdatedByEmail: noopUser.Email,
+	})
+	headBeforeNoOp := execGitTest(t, bareDir, "rev-parse", "main")
+	noOpRes, err := prSyncer.PushPart(ctx, part.ID, noopUser)
+	if err != nil {
+		t.Fatalf("无实质改动 PushPart 失败: %v", err)
+	}
+	headAfterNoOp := execGitTest(t, bareDir, "rev-parse", "main")
+	if headBeforeNoOp != headAfterNoOp || noOpRes.PushedFiles != 0 || noOpRes.Languages != 0 ||
+		noOpRes.Status.PendingTranslations != 0 || prHostCalls != 0 {
+		t.Fatalf("无实质改动时应跳过提交/推送/PR 并清空脏计数，got (%+v, headBefore=%s, headAfter=%s, prCalls=%d)",
+			noOpRes, headBeforeNoOp, headAfterNoOp, prHostCalls)
+	}
+}

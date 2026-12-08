@@ -919,9 +919,16 @@ func (m *Migrator) migrateComponent(
 		}
 	}
 
+	effectiveRefLang := proj.ReferenceLanguage
+	if effectiveRefLang == "" {
+		effectiveRefLang = refLang
+	}
+
 	// 从参考语言（缺省回退首个有效语言）初始化源词条并复用已拉取单元数据
 	sourceLang := ""
-	if len(unitsByLang[refLang]) > 0 {
+	if len(unitsByLang[effectiveRefLang]) > 0 {
+		sourceLang = effectiveRefLang
+	} else if len(unitsByLang[refLang]) > 0 {
 		sourceLang = refLang
 	} else if len(validLangOrder) > 0 {
 		sourceLang = validLangOrder[0]
@@ -949,6 +956,7 @@ func (m *Migrator) migrateComponent(
 		if err := m.parts.AddLanguage(ctx, part.ID, langCode); err != nil {
 			return 0, 0, false, createdProject, createdPart, err
 		}
+		isDirty := opts.PreferWeblateTranslations && langCode != effectiveRefLang
 		for _, u := range unitsByLang[langCode] {
 			if len(u.Key) > 191 {
 				continue
@@ -961,10 +969,10 @@ func (m *Migrator) migrateComponent(
 					EntryKey:     u.Key,
 					TargetText:   u.Target,
 					Approved:     approved,
-					Dirty:        opts.PreferWeblateTranslations,
+					Dirty:        isDirty,
 					UpdatedBy:    "weblate-migration",
 				}
-				if opts.ConflictPolicy == "overwrite" || opts.PreferWeblateTranslations {
+				if opts.ConflictPolicy == "overwrite" || isDirty {
 					if err := m.trans.UpsertTranslation(ctx, row); err != nil {
 						return 0, 0, false, createdProject, createdPart, err
 					}

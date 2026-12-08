@@ -395,9 +395,13 @@ func TestWeblateMigratorRealAPIContracts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("查询导入部件失败: %v", err)
 	}
+	enRows, err := trans.ListTranslations(ctx, mainPart.ID, "en_us")
+	if err != nil || len(enRows) != 1 || enRows[0].Dirty {
+		t.Fatalf("参考语言 en_us 迁移后不应被标记为 dirty: (%+v, %v)", enRows, err)
+	}
 	zhRows, err := trans.ListTranslations(ctx, mainPart.ID, "zh_cn")
-	if err != nil || len(zhRows) != 1 || zhRows[0].TargetText != "铁砧" {
-		t.Fatalf("中文译文未正确落库: (%+v, %v)", zhRows, err)
+	if err != nil || len(zhRows) != 1 || zhRows[0].TargetText != "铁砧" || !zhRows[0].Dirty {
+		t.Fatalf("中文译文未正确落库或未按 PreferWeblateTranslations 标脏: (%+v, %v)", zhRows, err)
 	}
 	suggs, err := trans.ListSuggestions(ctx, mainPart.ID, "zh_cn", "item.anvilcraft.anvil")
 	if err != nil || len(suggs) != 1 || suggs[0].Username != "alice" || suggs[0].Text != "超级铁砧" {
