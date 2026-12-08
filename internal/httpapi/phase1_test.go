@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"gorm.io/gorm"
 
 	"transcraft/internal/auth"
+	"transcraft/internal/config"
 	"transcraft/internal/model"
 	"transcraft/internal/secret"
 	"transcraft/internal/store"
@@ -715,3 +717,207 @@ func TestPhase1BidirectionalBindingEdgeHTTP(t *testing.T) {
 	}
 }
 
+type capturedSMTPHTTPMail struct {
+	cfg      config.SMTP
+	to       string
+	subject  string
+	textBody string
+}
+
+type testSMTPHTTPDeliverer struct {
+	mu    sync.Mutex
+	mails []capturedSMTPHTTPMail
+}
+
+func (d *testSMTPHTTPDeliverer) Deliver(_ context.Context, cfg config.SMTP, to, subject, textBody string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.mails = append(d.mails, capturedSMTPHTTPMail{
+		cfg:      cfg,
+		to:       to,
+		subject:  subject,
+		textBody: textBody,
+	})
+	return nil
+}
+
+func (d *testSMTPHTTPDeliverer) list() []capturedSMTPHTTPMail {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]capturedSMTPHTTPMail, len(d.mails))
+	copy(out, d.mails)
+	return out
+}
+
+func TestPhase1AdminSMTPConfigHTTP(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试库失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("表迁移失败: %v", err)
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	cipher, err := secret.NewAESGCMCipher("http-smtp-test-key")
+	if err != nil {
+		t.Fatalf("构造测试加密器失败: %v", err)
+	}
+	users := store.NewUserStore(db)
+	admin := store.NewAdminStore(db)
+	sessions := auth.NewRedisSessionStore(rdb)
+	deliverer := &testSMTPHTTPDeliverer{}
+	fallback := config.SMTP{
+		Host:     "smtp.file.example.com",
+		Port:     465,
+		Username: "file@example.com",
+		Password: "file-password",
+		From:     "TransCraft <file@example.com>",
+		UseTLS:   true,
+	}
+	mailer := auth.NewMailer(fallback, admin, cipher, deliverer)
+	authenticator := auth.NewAuthenticator(users, admin, sessions, mailer, cipher, auth.NewGitHubClient("", ""), time.Hour)
+	srv := NewServer("127.0.0.1:0", &Deps{
+		Users:     users,
+		Admin:     admin,
+		Auth:      authenticator,
+		Mailer:    mailer,
+		PublicURL: "http://127.0.0.1:8080",
+	})
+
+	ctx := context.Background()
+	hash, err := auth.HashPassword("pass1234")
+	if err != nil {
+		t.Fatalf("生成测试密码哈希失败: %v", err)
+	}
+	for _, u := range []*model.User{
+		{Username: "smtpowner", Email: "owner@example.com", PasswordHash: hash, DisplayName: "Owner", Role: "owner"},
+		{Username: "smtpadmin", Email: "admin@example.com", PasswordHash: hash, DisplayName: "Admin", Role: "admin"},
+		{Username: "normaluser", Email: "normal@example.com", PasswordHash: hash, DisplayName: "Normal", Role: "user"},
+	} {
+		if err := users.Create(ctx, u); err != nil {
+			t.Fatalf("创建测试用户 %s 失败: %v", u.Username, err)
+		}
+	}
+
+	loginAs := func(account string) auth.LoginResult {
+		t.Helper()
+		status, body := doJSONRequest(t, srv, "POST", "/api/auth/login", "", map[string]string{
+			"account": account, "password": "pass1234",
+		})
+		if status != consts.StatusOK {
+			t.Fatalf("登录 %s 失败: %d %s", account, status, body)
+		}
+		var out auth.LoginResult
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("解析登录响应失败: %v", err)
+		}
+		return out
+	}
+
+	ownerLogin := loginAs("smtpowner")
+	adminLogin := loginAs("smtpadmin")
+	normalLogin := loginAs("normaluser")
+
+	// 1. 普通用户访问管理 SMTP 接口应返回 403
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{"GET", "/api/admin/smtp", nil},
+		{"PUT", "/api/admin/smtp", map[string]any{"enabled": true, "host": "smtp.x.com", "port": 587, "from": "a@b.com"}},
+		{"POST", "/api/admin/smtp/test", map[string]string{"to": "a@b.com"}},
+	} {
+		status, _ := doJSONRequest(t, srv, tc.method, tc.path, normalLogin.Token, tc.body)
+		if status != consts.StatusForbidden {
+			t.Fatalf("普通用户请求 %s %s 应返回 403，got %d", tc.method, tc.path, status)
+		}
+	}
+
+	// 2. 初始 GET /api/admin/smtp（使用 admin 角色）回退展示配置文件来源且绝不返回明文密码
+	status, getBody := doJSONRequest(t, srv, "GET", "/api/admin/smtp", adminLogin.Token, nil)
+	if status != consts.StatusOK {
+		t.Fatalf("admin 获取 SMTP 配置失败: %d %s", status, getBody)
+	}
+	if bytes.Contains(getBody, []byte("file-password")) || !bytes.Contains(getBody, []byte(`"source":"file"`)) {
+		t.Fatalf("GET /api/admin/smtp 响应异常或泄露明文密码: %s", getBody)
+	}
+
+	// 3. 非法配置或跨端口降级不带新密码应返回 400
+	status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/smtp", ownerLogin.Token, map[string]any{
+		"enabled": true, "host": "smtp.example.com:587", "port": 587, "from": "a@b.com",
+	})
+	if status != consts.StatusBadRequest {
+		t.Fatalf("host 含端口应返回 400，got %d", status)
+	}
+	status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/smtp", ownerLogin.Token, map[string]any{
+		"enabled": true, "host": "smtp.file.example.com", "port": 587, "username": "file@example.com", "from": "file@example.com", "useTls": true,
+	})
+	if status != consts.StatusBadRequest {
+		t.Fatalf("修改端口未重填密码时应返回 400，got %d", status)
+	}
+
+	// 4. PUT /api/admin/smtp 更新为数据库配置并加密保存新密码
+	status, putBody := doJSONRequest(t, srv, "PUT", "/api/admin/smtp", adminLogin.Token, map[string]any{
+		"enabled":  true,
+		"host":     "smtp.live.example.com",
+		"port":     587,
+		"username": "noreply@live.example.com",
+		"password": "db-secret-password",
+		"from":     "TransCraft Live <noreply@live.example.com>",
+		"useTls":   true,
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("保存 SMTP 配置失败: %d %s", status, putBody)
+	}
+	if bytes.Contains(putBody, []byte("db-secret-password")) || !bytes.Contains(putBody, []byte(`"source":"database"`)) || !bytes.Contains(putBody, []byte(`"hasPassword":true`)) {
+		t.Fatalf("PUT /api/admin/smtp 响应异常或泄露明文密码: %s", putBody)
+	}
+
+	// 5. POST /api/admin/smtp/test 降级 TLS 不重填密码应返回 400，正常测试返回 204 并实际带库内密码发信
+	status, _ = doJSONRequest(t, srv, "POST", "/api/admin/smtp/test", ownerLogin.Token, map[string]any{
+		"to": "check@example.com", "useTls": false,
+	})
+	if status != consts.StatusBadRequest {
+		t.Fatalf("测试发信降级 TLS 且未重填密码应返回 400，got %d", status)
+	}
+	status, testBody := doJSONRequest(t, srv, "POST", "/api/admin/smtp/test", ownerLogin.Token, map[string]any{
+		"to": "check@example.com",
+	})
+	if status != consts.StatusNoContent {
+		t.Fatalf("发送 SMTP 测试邮件失败: %d %s", status, testBody)
+	}
+	mails := deliverer.list()
+	if len(mails) != 1 || mails[0].cfg.Host != "smtp.live.example.com" || mails[0].cfg.Password != "db-secret-password" || mails[0].to != "check@example.com" {
+		t.Fatalf("测试邮件投递参数异常: %+v", mails)
+	}
+
+	// 6. 注册验证码接口 /api/auth/email-code 立即采用保存后的数据库 SMTP 配置发信
+	status, codeBody := doJSONRequest(t, srv, "POST", "/api/auth/email-code", "", map[string]string{
+		"email": "newuser@example.com",
+	})
+	if status != consts.StatusNoContent {
+		t.Fatalf("发送注册验证码失败: %d %s", status, codeBody)
+	}
+	mails = deliverer.list()
+	if len(mails) != 2 || mails[1].cfg.Host != "smtp.live.example.com" || mails[1].to != "newuser@example.com" {
+		t.Fatalf("注册验证码未切换至新保存的 SMTP 配置: %+v", mails)
+	}
+
+	// 7. clearPassword 清空已保存密码后返回 hasPassword=false
+	status, clearedBody := doJSONRequest(t, srv, "PUT", "/api/admin/smtp", ownerLogin.Token, map[string]any{
+		"enabled":       true,
+		"host":          "smtp.live.example.com",
+		"port":          587,
+		"username":      "",
+		"clearPassword": true,
+		"from":          "noreply@live.example.com",
+		"useTls":        true,
+	})
+	if status != consts.StatusOK || !bytes.Contains(clearedBody, []byte(`"hasPassword":false`)) {
+		t.Fatalf("clearPassword 清空密码失败: %d %s", status, clearedBody)
+	}
+}

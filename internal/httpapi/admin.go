@@ -287,3 +287,51 @@ func (d *Deps) AdminUpdateGitHubAuth(ctx context.Context, c *app.RequestContext)
 	}
 	c.JSON(consts.StatusOK, cfg)
 }
+
+func (d *Deps) AdminGetSMTP(ctx context.Context, c *app.RequestContext) {
+	if d.Mailer == nil {
+		respondError(c, consts.StatusServiceUnavailable, "邮件配置服务未就绪")
+		return
+	}
+	cfg, err := d.Mailer.GetAdminConfig(ctx)
+	if err != nil {
+		handleDomainError(c, "读取 SMTP 配置", err)
+		return
+	}
+	c.JSON(consts.StatusOK, cfg)
+}
+
+func (d *Deps) AdminUpdateSMTP(ctx context.Context, c *app.RequestContext) {
+	if d.Mailer == nil {
+		respondError(c, consts.StatusServiceUnavailable, "邮件配置服务未就绪")
+		return
+	}
+	var body auth.SMTPConfigUpdate
+	if err := c.BindJSON(&body); err != nil {
+		respondError(c, consts.StatusBadRequest, "SMTP 配置格式错误")
+		return
+	}
+	cfg, err := d.Mailer.UpdateAdminConfig(ctx, body)
+	if err != nil {
+		handleDomainError(c, "保存 SMTP 配置", err)
+		return
+	}
+	c.JSON(consts.StatusOK, cfg)
+}
+
+func (d *Deps) AdminTestSMTP(ctx context.Context, c *app.RequestContext) {
+	if d.Mailer == nil {
+		respondError(c, consts.StatusServiceUnavailable, "邮件配置服务未就绪")
+		return
+	}
+	var body auth.SMTPTestInput
+	if err := c.BindJSON(&body); err != nil {
+		respondError(c, consts.StatusBadRequest, "测试邮件参数格式错误")
+		return
+	}
+	if err := d.Mailer.SendTestEmail(ctx, body); err != nil {
+		handleDomainError(c, "发送 SMTP 测试邮件", err)
+		return
+	}
+	c.Status(consts.StatusNoContent)
+}

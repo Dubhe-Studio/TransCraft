@@ -89,10 +89,10 @@ func main() {
 		},
 	)
 	sessionStore := auth.NewRedisSessionStore(redisClient)
-	codeSender := auth.NewCodeSender(cfg.SMTP)
+	mailer := auth.NewMailer(cfg.SMTP, adminStore, cipher, nil)
 	githubClient := auth.NewGitHubClient("", "")
 	sessionTTL := time.Duration(cfg.Security.SessionTTLHours) * time.Hour
-	authenticator := auth.NewAuthenticator(userStore, adminStore, sessionStore, codeSender, cipher, githubClient, sessionTTL)
+	authenticator := auth.NewAuthenticator(userStore, adminStore, sessionStore, mailer, cipher, githubClient, sessionTTL)
 
 	srv := httpapi.NewServer(cfg.Server.Address, &httpapi.Deps{
 		DB:           db,
@@ -106,6 +106,7 @@ func main() {
 		Migrations:   migrator,
 		Access:       accessChecker,
 		Auth:         authenticator,
+		Mailer:       mailer,
 		PublicURL:    cfg.Server.PublicURL,
 		TrustedProxy: cfg.Server.TrustedProxy,
 		ServerAddr:   cfg.Server.Address,

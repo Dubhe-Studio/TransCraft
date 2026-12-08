@@ -49,6 +49,7 @@ import type {
   ProgressStats,
   SiteGroup,
   SiteLinks,
+  SmtpAdminConfig,
   TranslationEntry,
   TranslationSuggestion,
   UserOption,
@@ -77,6 +78,18 @@ const demoToken = 'mock-token'
 
 // 记录最近一次登录/注册的账号，使 /users/me 与会话保持一致
 let sessionUser: UserProfile = demoUser
+
+const mockSmtpState: SmtpAdminConfig & { password: string } = {
+  enabled: false,
+  host: '',
+  port: 587,
+  username: '',
+  hasPassword: false,
+  password: '',
+  from: '',
+  useTls: true,
+  source: 'none',
+}
 
 const languages: LanguageInfo[] = [
   { code: 'en_us', name: 'English (US)' },
@@ -2218,6 +2231,114 @@ async function route(
       return
     }
     sendJson(res, 200, result.config)
+    return
+  }
+
+  if (req.method === 'GET' && path === '/api/admin/smtp') {
+    if (!requireAdmin(req, res)) return
+    const { password: _hidden, ...publicView } = mockSmtpState
+    sendJson(res, 200, publicView)
+    return
+  }
+
+  if (req.method === 'PUT' && path === '/api/admin/smtp') {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    const enabled = Boolean(body.enabled)
+    const host = typeof body.host === 'string' ? body.host.trim() : ''
+    const rawPort = typeof body.port === 'number' && Number.isFinite(body.port) ? Math.trunc(body.port) : 587
+    const port = rawPort === 0 ? 587 : rawPort
+    const username = typeof body.username === 'string' ? body.username.trim() : ''
+    const from = typeof body.from === 'string' ? body.from.trim() : ''
+    const useTls = Boolean(body.useTls)
+    if (host.length > 255 || username.length > 255 || from.length > 255) {
+      sendJson(res, 400, { message: 'SMTP 配置字段长度不能超过 255 字符' })
+      return
+    }
+    if (/[\s/\\@]/.test(host) || (host.includes(':') && !/^(\[[\da-fA-F:]+\]|[\da-fA-F:]+)$/.test(host))) {
+      sendJson(res, 400, { message: 'SMTP 服务器地址格式不正确，请仅填写主机名或 IP' })
+      return
+    }
+    if (port < 1 || port > 65535) {
+      sendJson(res, 400, { message: 'SMTP 端口必须在 1 到 65535 之间' })
+      return
+    }
+    if (from && !from.includes('@')) {
+      sendJson(res, 400, { message: '发件人邮箱格式不正确' })
+      return
+    }
+    if (enabled && !host) {
+      sendJson(res, 400, { message: '启用 SMTP 发信时必须填写服务器地址' })
+      return
+    }
+    if (enabled && !(from || username).includes('@')) {
+      sendJson(res, 400, { message: '启用 SMTP 发信时必须填写有效的发件人地址或认证用户名' })
+      return
+    }
+    if (body.clearPassword) {
+      mockSmtpState.password = ''
+    } else if (typeof body.password === 'string' && body.password !== '') {
+      mockSmtpState.password = body.password
+    } else if (
+      mockSmtpState.password !== '' &&
+      host !== '' &&
+      (host.toLowerCase() !== mockSmtpState.host.toLowerCase() ||
+        username !== mockSmtpState.username ||
+        port !== mockSmtpState.port ||
+        (mockSmtpState.useTls && !useTls))
+    ) {
+      sendJson(res, 400, { message: '修改服务器地址、端口、认证用户名或关闭 TLS 时，请重新输入 SMTP 密码或先清空旧密码' })
+      return
+    }
+    mockSmtpState.enabled = enabled
+    mockSmtpState.host = host
+    mockSmtpState.port = port
+    mockSmtpState.username = username
+    mockSmtpState.from = from
+    mockSmtpState.useTls = useTls
+    mockSmtpState.hasPassword = mockSmtpState.password !== ''
+    mockSmtpState.source = 'database'
+    const { password: _hidden, ...publicView } = mockSmtpState
+    sendJson(res, 200, publicView)
+    return
+  }
+
+  if (req.method === 'POST' && path === '/api/admin/smtp/test') {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    const to = typeof body.to === 'string' ? body.to.trim() : ''
+    if (!to.includes('@')) {
+      sendJson(res, 400, { message: '邮箱格式不正确' })
+      return
+    }
+    const host = typeof body.host === 'string' ? body.host.trim() : mockSmtpState.host
+    const rawPort = typeof body.port === 'number' && Number.isFinite(body.port) ? Math.trunc(body.port) : mockSmtpState.port
+    if (typeof body.port === 'number' && (rawPort < 1 || rawPort > 65535)) {
+      sendJson(res, 400, { message: 'SMTP 端口必须在 1 到 65535 之间' })
+      return
+    }
+    const port = rawPort === 0 ? 587 : rawPort
+    const username = typeof body.username === 'string' ? body.username.trim() : mockSmtpState.username
+    const from = typeof body.from === 'string' ? body.from.trim() : mockSmtpState.from
+    const useTls = typeof body.useTls === 'boolean' ? body.useTls : mockSmtpState.useTls
+    if (port < 1 || port > 65535 || !host || !(from || username).includes('@')) {
+      sendJson(res, 400, { message: '测试邮件所需的 SMTP 参数不完整或格式不正确' })
+      return
+    }
+    const hasNewPass = typeof body.password === 'string' && body.password !== ''
+    if (
+      !body.clearPassword &&
+      !hasNewPass &&
+      mockSmtpState.password &&
+      (host.toLowerCase() !== mockSmtpState.host.toLowerCase() ||
+        username !== mockSmtpState.username ||
+        port !== mockSmtpState.port ||
+        (mockSmtpState.useTls && !useTls))
+    ) {
+      sendJson(res, 400, { message: '修改服务器地址、端口、认证用户名或关闭 TLS 测试时，请重新输入 SMTP 密码' })
+      return
+    }
+    sendJson(res, 204, undefined)
     return
   }
 

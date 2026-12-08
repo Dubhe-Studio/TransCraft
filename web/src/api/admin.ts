@@ -1,5 +1,15 @@
 import { del, get, post, put } from './client'
-import type { AdminUser, InviteCode, RegisterConfig, SiteGroup, SiteGroupInput, UserRole } from './types'
+import type {
+  AdminUser,
+  InviteCode,
+  RegisterConfig,
+  SiteGroup,
+  SiteGroupInput,
+  SmtpAdminConfig,
+  SmtpConfigUpdateInput,
+  SmtpTestInput,
+  UserRole,
+} from './types'
 
 export function adminUsers(): Promise<AdminUser[]> {
   return get<AdminUser[]>('/admin/users')
@@ -43,4 +53,16 @@ export function updateSiteGroup(id: number, input: SiteGroupInput): Promise<Site
 
 export function deleteSiteGroup(id: number): Promise<void> {
   return del<void>(`/admin/groups/${id}`)
+}
+
+export function adminSmtpConfig(): Promise<SmtpAdminConfig> {
+  return get<SmtpAdminConfig>('/admin/smtp')
+}
+
+export function updateAdminSmtpConfig(input: SmtpConfigUpdateInput): Promise<SmtpAdminConfig> {
+  return put<SmtpAdminConfig>('/admin/smtp', input)
+}
+
+export function testAdminSmtpConfig(input: SmtpTestInput): Promise<void> {
+  return post<void>('/admin/smtp/test', input)
 }

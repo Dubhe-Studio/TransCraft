@@ -445,3 +445,42 @@ export interface PartVcsSyncResult {
   pullRequestNumber: number
   status: PartVcsStatus
 }
+
+/** 当前生效 SMTP 配置来源：database（管理后台保存）、file（启动配置文件）或 none（未配置） */
+export type SmtpConfigSource = 'database' | 'file' | 'none'
+
+/** 管理后台读取的脱敏 SMTP 发信配置 */
+export interface SmtpAdminConfig {
+  enabled: boolean
+  host: string
+  port: number
+  username: string
+  hasPassword: boolean
+  from: string
+  useTls: boolean
+  source: SmtpConfigSource
+}
+
+/** 管理员更新 SMTP 发信配置时的提交参数 */
+export interface SmtpConfigUpdateInput {
+  enabled: boolean
+  host: string
+  port: number
+  username: string
+  password?: string
+  clearPassword?: boolean
+  from: string
+  useTls: boolean
+}
+
+/** 发送 SMTP 测试邮件请求参数（可携带当前表单未保存覆盖值） */
+export interface SmtpTestInput {
+  to: string
+  host?: string
+  port?: number
+  username?: string
+  password?: string
+  clearPassword?: boolean
+  from?: string
+  useTls?: boolean
+}

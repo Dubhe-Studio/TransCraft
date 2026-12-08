@@ -32,6 +32,7 @@ type Deps struct {
 	Migrations   *migration.Migrator
 	Access       access.Checker
 	Auth         *auth.Authenticator
+	Mailer       auth.Mailer
 	PublicURL    string
 	TrustedProxy bool
 	ServerAddr   string
@@ -97,6 +98,11 @@ func NewServer(address string, deps *Deps) *server.Hertz {
 			adminGroup.PUT("/site-links", deps.UpdateSiteLinks)
 			adminGroup.GET("/github-auth", deps.AdminGetGitHubAuth)
 			adminGroup.PUT("/github-auth", deps.AdminUpdateGitHubAuth)
+			if deps.Mailer != nil {
+				adminGroup.GET("/smtp", deps.AdminGetSMTP)
+				adminGroup.PUT("/smtp", deps.AdminUpdateSMTP)
+				adminGroup.POST("/smtp/test", deps.AdminTestSMTP)
+			}
 
 			if deps.Migrations != nil {
 				adminGroup.POST("/migrations/weblate/probe", deps.ProbeWeblateMigration)
