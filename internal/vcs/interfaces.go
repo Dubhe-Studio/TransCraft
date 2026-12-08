@@ -14,19 +14,33 @@ type PullRequestSpec struct {
 	Body  string
 }
 
+// ForkInfo 描述在代码托管平台检索或自动创建后的 Fork 仓库归属与克隆地址。
+type ForkInfo struct {
+	Owner    string
+	CloneURL string
+}
+
 // PullRequestInfo 记录创建或检索到的 GitHub 拉取请求编号与网页链接。
 type PullRequestInfo struct {
 	Number int    `json:"number"`
 	URL    string `json:"url"`
 }
 
-// SyncStatus 为部件详情页展示的版本控制同步状态与令牌配置概览。
+// SyncStatus 为部件详情页展示的版本控制同步状态、有效策略来源与令牌配置概览。
 type SyncStatus struct {
 	PartID              uint64 `json:"partId"`
 	RepoURL             string `json:"repoUrl"`
 	Branch              string `json:"branch"`
+	PushMode            string `json:"pushMode"`
+	PRForkMode          string `json:"prForkMode"`
 	ForkOwner           string `json:"forkOwner"`
 	ForkBranch          string `json:"forkBranch"`
+	EffectivePushMode   string `json:"effectivePushMode"`
+	PushModeSource      string `json:"pushModeSource"`
+	EffectivePRUseFork  bool   `json:"effectivePrUseFork"`
+	PRForkModeSource    string `json:"prForkModeSource"`
+	EffectiveForkOwner  string `json:"effectiveForkOwner"`
+	EffectivePRBranch   string `json:"effectivePrBranch"`
 	LastSyncedCommit    string `json:"lastSyncedCommit"`
 	LastSyncedAt        string `json:"lastSyncedAt"`
 	LastSyncStatus      string `json:"lastSyncStatus"`
@@ -70,8 +84,10 @@ type GitRunner interface {
 	Push(ctx context.Context, workDir, remoteURL, localBranch, remoteBranch, expectedTip, token string) error
 }
 
-// PullRequestHost 抽象代码托管平台创建或更新拉取请求的接口。
+// PullRequestHost 抽象代码托管平台自动 Fork 与创建或更新拉取请求的接口。
 type PullRequestHost interface {
+	// EnsureFork 确认目标拥有者名下存在指定上游仓库的 Fork（未指定 forkOwner 时自动识别当前令牌所属账号），不存在则自动创建并等待就绪。
+	EnsureFork(ctx context.Context, token, upstreamOwner, upstreamRepo, forkOwner string) (*ForkInfo, error)
 	// EnsurePullRequest 检查是否已有打开的同源拉取请求；存在则返回已有条目，否则新建。
 	EnsurePullRequest(ctx context.Context, token string, spec PullRequestSpec) (*PullRequestInfo, error)
 }

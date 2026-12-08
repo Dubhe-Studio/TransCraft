@@ -22,6 +22,8 @@ type partView struct {
 	Namespace    string `json:"namespace"`
 	RepoURL      string `json:"repoUrl"`
 	Branch       string `json:"branch"`
+	PushMode     string `json:"pushMode"`
+	PRForkMode   string `json:"prForkMode"`
 	ForkOwner    string `json:"forkOwner"`
 	ForkBranch   string `json:"forkBranch"`
 	FileMask     string `json:"fileMask"`
@@ -45,6 +47,8 @@ func toPartView(p *model.Part) partView {
 		Namespace:    p.Namespace,
 		RepoURL:      p.RepoURL,
 		Branch:       p.Branch,
+		PushMode:     p.PushMode,
+		PRForkMode:   p.PRForkMode,
 		ForkOwner:    p.ForkOwner,
 		ForkBranch:   p.ForkBranch,
 		FileMask:     p.FileMask,
@@ -59,6 +63,8 @@ type partInputBody struct {
 	Namespace    string `json:"namespace"`
 	RepoURL      string `json:"repoUrl"`
 	Branch       string `json:"branch"`
+	PushMode     string `json:"pushMode"`
+	PRForkMode   string `json:"prForkMode"`
 	ForkOwner    string `json:"forkOwner"`
 	ForkBranch   string `json:"forkBranch"`
 	FileMask     string `json:"fileMask"`
@@ -71,7 +77,6 @@ func validatePartInput(body *partInputBody, allowLocalRepo bool) (string, bool) 
 	body.Namespace = strings.TrimSpace(body.Namespace)
 	body.RepoURL = strings.TrimSpace(body.RepoURL)
 	body.Branch = strings.TrimSpace(body.Branch)
-	body.ForkOwner = strings.TrimSpace(body.ForkOwner)
 	body.ForkBranch = strings.TrimSpace(body.ForkBranch)
 	body.FileMask = strings.TrimSpace(body.FileMask)
 	body.TemplatePath = strings.TrimSpace(body.TemplatePath)
@@ -93,12 +98,30 @@ func validatePartInput(body *partInputBody, allowLocalRepo bool) (string, bool) 
 	if _, err := vcs.ValidateBranchName(body.Branch); err != nil {
 		return err.Error(), false
 	}
+	pushMode, err := vcs.NormalizePushMode(body.PushMode)
+	if err != nil {
+		return err.Error(), false
+	}
+	body.PushMode = pushMode
+	prForkMode, err := vcs.NormalizePRForkMode(body.PRForkMode)
+	if err != nil {
+		return err.Error(), false
+	}
+	body.PRForkMode = prForkMode
+	forkOwner, err := vcs.NormalizeForkOwner(body.ForkOwner)
+	if err != nil {
+		return err.Error(), false
+	}
+	body.ForkOwner = forkOwner
 	if body.ForkBranch != "" {
 		if _, err := vcs.ValidateBranchName(body.ForkBranch); err != nil {
 			return err.Error(), false
 		}
+		if body.PushMode == vcs.PushModePR && body.PRForkMode == vcs.PRForkModeSameRepo && body.ForkBranch == body.Branch {
+			return "同仓库 PR 模式下，目标 PR 分支不能与基础分支相同", false
+		}
 	}
-	if len(body.Branch) > 128 || len(body.ForkOwner) > 128 || len(body.ForkBranch) > 128 || len(body.FileMask) > 512 || len(body.TemplatePath) > 512 {
+	if len(body.Branch) > 128 || len(body.ForkBranch) > 128 || len(body.FileMask) > 512 || len(body.TemplatePath) > 512 {
 		return "VCS 或路径字段超出允许长度", false
 	}
 	return "", true
@@ -149,6 +172,8 @@ func (d *Deps) CreatePart(ctx context.Context, c *app.RequestContext) {
 		Namespace:    body.Namespace,
 		RepoURL:      body.RepoURL,
 		Branch:       body.Branch,
+		PushMode:     body.PushMode,
+		PRForkMode:   body.PRForkMode,
 		ForkOwner:    body.ForkOwner,
 		ForkBranch:   body.ForkBranch,
 		FileMask:     body.FileMask,
@@ -259,6 +284,8 @@ func (d *Deps) UpdatePart(ctx context.Context, c *app.RequestContext) {
 	part.Namespace = body.Namespace
 	part.RepoURL = body.RepoURL
 	part.Branch = body.Branch
+	part.PushMode = body.PushMode
+	part.PRForkMode = body.PRForkMode
 	part.ForkOwner = body.ForkOwner
 	part.ForkBranch = body.ForkBranch
 	part.FileMask = body.FileMask

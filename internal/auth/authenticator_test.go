@@ -799,4 +799,300 @@ func TestGitHubAvatarResolutionAndSync(t *testing.T) {
 	}
 }
 
+func setupAuthTestWithUsers(t *testing.T, gh GitHubClient) (*Authenticator, store.UserStore, store.AdminStore, *capturedCodeSender) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试 SQLite 失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("自动迁移失败: %v", err)
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	cipher, err := secret.NewAESGCMCipher("auth-extra-test-key")
+	if err != nil {
+		t.Fatalf("构造加密器失败: %v", err)
+	}
+	users := store.NewUserStore(db)
+	admin := store.NewAdminStore(db)
+	sessions := NewRedisSessionStore(rdb)
+	sender := &capturedCodeSender{}
+	authSvc := NewAuthenticator(users, admin, sessions, sender, cipher, gh, time.Hour)
+	return authSvc, users, admin, sender
+}
+
+func TestPasswordResetAndMigratedPasswordSetup(t *testing.T) {
+	ctx := context.Background()
+	authSvc, users, _, sender := setupAuthTestWithUsers(t, NewGitHubClient("", ""))
+
+	// 1. 先注册一个常规账号并登录取得会话令牌
+	if err := authSvc.SendEmailCode(ctx, "alice@example.com"); err != nil {
+		t.Fatalf("发送注册验证码失败: %v", err)
+	}
+	aliceRes, err := authSvc.Register(ctx, RegisterInput{
+		Username: "alice", Email: "alice@example.com", Password: "oldpass123", EmailCode: sender.lastCode,
+	})
+	if err != nil {
+		t.Fatalf("注册 alice 失败: %v", err)
+	}
+
+	// 2. 创建一个从 Weblate 迁移而来、PasswordHash 为空的账号，以及一个占位邮箱账号
+	migrated := &model.User{
+		Username:     "migrated_u",
+		Email:        "migrated@example.com",
+		PasswordHash: "",
+		DisplayName:  "Migrated User",
+		Role:         "user",
+	}
+	if err := users.Create(ctx, migrated); err != nil {
+		t.Fatalf("创建迁移用户失败: %v", err)
+	}
+	if _, err := authSvc.Login(ctx, "migrated_u", "any-pass"); err == nil {
+		t.Fatal("未设置密码的迁移账号使用密码登录应失败")
+	}
+
+	// 3. 占位邮箱拒绝发送重置验证码或重置密码
+	if err := authSvc.SendPasswordResetCode(ctx, "123+bot@users.noreply.github.com"); err == nil {
+		t.Fatal("GitHub 占位邮箱应被拒绝发送重置验证码")
+	}
+	if err := authSvc.SendPasswordResetCode(ctx, "ghost@migrated.transcraft.local"); err == nil {
+		t.Fatal("迁移占位邮箱应被拒绝发送重置验证码")
+	}
+
+	// 4. 迁移用户通过邮箱验证码首次设置密码
+	if err := authSvc.SendPasswordResetCode(ctx, "migrated@example.com"); err != nil {
+		t.Fatalf("发送迁移账号设密验证码失败: %v", err)
+	}
+	if err := authSvc.ResetPassword(ctx, ResetPasswordInput{
+		Email:       "migrated@example.com",
+		EmailCode:   "000000",
+		NewPassword: "newpass789",
+	}); err == nil {
+		t.Fatal("错误验证码不应完成重置")
+	}
+	if err := authSvc.ResetPassword(ctx, ResetPasswordInput{
+		Email:       "migrated@example.com",
+		EmailCode:   sender.lastCode,
+		NewPassword: "newpass789",
+	}); err != nil {
+		t.Fatalf("迁移用户设置密码失败: %v", err)
+	}
+	migratedLogin, err := authSvc.Login(ctx, "migrated@example.com", "newpass789")
+	if err != nil || !migratedLogin.User.HasPassword {
+		t.Fatalf("设置密码后应可直接邮箱登录且 HasPassword=true: (%+v, %v)", migratedLogin, err)
+	}
+
+	// 5. 常规用户重置密码后应吊销已有会话并废止旧密码
+	if err := authSvc.SendPasswordResetCode(ctx, "alice@example.com"); err != nil {
+		t.Fatalf("发送重置验证码失败: %v", err)
+	}
+	if err := authSvc.ResetPassword(ctx, ResetPasswordInput{
+		Email:       "alice@example.com",
+		EmailCode:   sender.lastCode,
+		NewPassword: "aliceNewPass!",
+	}); err != nil {
+		t.Fatalf("alice 重置密码失败: %v", err)
+	}
+	if _, err := authSvc.ResolveSession(ctx, aliceRes.Token); err == nil {
+		t.Fatal("重置密码后旧会话令牌应被立即吊销")
+	}
+	if _, err := authSvc.Login(ctx, "alice", "oldpass123"); err == nil {
+		t.Fatal("重置密码后旧密码应失效")
+	}
+	if _, err := authSvc.Login(ctx, "alice", "aliceNewPass!"); err != nil {
+		t.Fatalf("重置密码后新密码登录失败: %v", err)
+	}
+
+	// 6. 禁用及归档账号均不允许重置密码
+	if _, err := users.SetDisabled(ctx, "migrated_u", true); err != nil {
+		t.Fatalf("禁用 migrated_u 失败: %v", err)
+	}
+	if err := authSvc.SendPasswordResetCode(ctx, "migrated@example.com"); err == nil {
+		t.Fatal("已禁用用户不应收到重置验证码")
+	}
+	if _, err := users.SetDisabled(ctx, "migrated_u", false); err != nil {
+		t.Fatalf("启用 migrated_u 失败: %v", err)
+	}
+	if _, err := users.SetArchived(ctx, "migrated_u", true); err != nil {
+		t.Fatalf("归档 migrated_u 失败: %v", err)
+	}
+	if err := authSvc.SendPasswordResetCode(ctx, "migrated@example.com"); err == nil {
+		t.Fatal("已归档用户不应收到重置验证码")
+	}
+}
+
+func TestGitHubInviteEnforcementAndAccountStatusGuards(t *testing.T) {
+	ctx := context.Background()
+	var ghUserID atomic.Int64
+	var ghLogin atomic.Value
+	var ghEmail atomic.Value
+	ghUserID.Store(1001)
+	ghLogin.Store("firstocto")
+	ghEmail.Store("firstocto@example.com")
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-invite-1",
+				"user_code":        "INV-1111",
+				"verification_uri": "https://github.com/login/device",
+				"expires_in":       900,
+				"interval":         1,
+			})
+		case "/login/oauth/access_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-test"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         ghUserID.Load(),
+				"login":      ghLogin.Load().(string),
+				"name":       ghLogin.Load().(string),
+				"email":      ghEmail.Load().(string),
+				"avatar_url": "https://avatars.example.com/u/test",
+			})
+		case "/user/emails":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"email": ghEmail.Load().(string), "primary": true, "verified": true},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockServer.Close()
+
+	authSvc, users, admin, sender := setupAuthTestWithUsers(t, NewGitHubClient(mockServer.URL, mockServer.URL))
+	if err := authSvc.SetRegisterInviteRequired(ctx, true); err != nil {
+		t.Fatalf("开启邀请码失败: %v", err)
+	}
+	if _, err := authSvc.UpdateGitHubAdminConfig(ctx, GitHubConfigUpdate{
+		Enabled:  true,
+		ClientID: DefaultGitHubClientID,
+	}, "http://127.0.0.1:8080"); err != nil {
+		t.Fatalf("启用 GitHub 登录失败: %v", err)
+	}
+
+	// 1. 库中零用户时，首位用户经 GitHub Device Flow 登录即使开启邀请码也免填且成为 owner
+	start1, err := authSvc.StartGitHubDeviceFlow(ctx)
+	if err != nil {
+		t.Fatalf("启动首个 Device Flow 失败: %v", err)
+	}
+	poll1, err := authSvc.PollGitHubDeviceFlow(ctx, start1.DeviceCode)
+	if err != nil || poll1.Status != "authorized" || poll1.Login == nil || poll1.Login.User.Role != "owner" {
+		t.Fatalf("首位用户应直接授权成为 owner: (%+v, %v)", poll1, err)
+	}
+
+	// 2. 开启邀请码且已有用户时，新 GitHub 账号 Device Flow 不得绕过邀请码直接建号
+	ghUserID.Store(2002)
+	ghLogin.Store("newocto")
+	ghEmail.Store("newocto@example.com")
+	start2, _ := authSvc.StartGitHubDeviceFlow(ctx)
+	poll2, err := authSvc.PollGitHubDeviceFlow(ctx, start2.DeviceCode)
+	if err != nil || poll2.Status != "invite_required" || poll2.InviteToken == "" || poll2.GitHubLogin != "newocto" {
+		t.Fatalf("新用户 Device Flow 应要求邀请码: (%+v, %v)", poll2, err)
+	}
+	if _, err := users.FindByUsername(ctx, "newocto"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("尚未提交邀请码时不得提前创建账号，got %v", err)
+	}
+
+	// 错误邀请码超过 5 次后该 inviteToken 应作废
+	if err := admin.CreateInvite(ctx, &model.InviteCode{Code: "VALID-GH-INV", CreatedBy: poll1.Login.User.ID}); err != nil {
+		t.Fatalf("创建邀请码失败: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := authSvc.CompleteGitHubSignup(ctx, poll2.InviteToken, "WRONG-CODE"); err == nil {
+			t.Fatalf("第 %d 次错误邀请码不应成功", i+1)
+		}
+	}
+	if _, err := authSvc.CompleteGitHubSignup(ctx, poll2.InviteToken, "VALID-GH-INV"); err == nil {
+		t.Fatal("错误次数耗尽后即使传入正确邀请码也应拒绝")
+	}
+
+	// 3. Web OAuth 同样受邀拦截，并验证用正确邀请码成功完成注册建号
+	if _, err := authSvc.UpdateGitHubAdminConfig(ctx, GitHubConfigUpdate{
+		Enabled:      true,
+		ClientID:     DefaultGitHubClientID,
+		ClientSecret: ptrString("sec-value"),
+	}, "http://127.0.0.1:8080"); err != nil {
+		t.Fatalf("切换至 Web OAuth 失败: %v", err)
+	}
+	const testOrigin = "http://127.0.0.1:8080"
+	authz, err := authSvc.StartGitHubOAuthAuthorize(ctx, testOrigin, "/projects")
+	if err != nil {
+		t.Fatalf("发起 Web OAuth 失败: %v", err)
+	}
+	cbRes, err := authSvc.CompleteGitHubOAuthCallback(ctx, testOrigin, "code-1", authz.State, 0)
+	if err != nil || cbRes.Action != "invite_required" || cbRes.InviteToken == "" || cbRes.RedirectPath != "/projects" {
+		t.Fatalf("新用户 Web OAuth 应要求邀请码: (%+v, %v)", cbRes, err)
+	}
+	completed, err := authSvc.CompleteGitHubSignup(ctx, cbRes.InviteToken, "VALID-GH-INV")
+	if err != nil || completed.User.Username != "newocto" {
+		t.Fatalf("凭有效邀请码完成 GitHub 注册失败: (%+v, %v)", completed, err)
+	}
+	if _, err := authSvc.ResolveSession(ctx, completed.Token); err != nil {
+		t.Fatalf("GitHub 完成注册签发的会话应有效: %v", err)
+	}
+
+	// 4. 已有已验证邮箱用户通过 GitHub 登录无需邀请码直接关联登录
+	_ = authSvc.SendEmailCode(ctx, "boundmail@example.com")
+	if _, err := authSvc.Register(ctx, RegisterInput{
+		Username: "boundmail", Email: "boundmail@example.com", Password: "password123", EmailCode: sender.lastCode,
+		InviteCode: func() string {
+			_ = admin.CreateInvite(ctx, &model.InviteCode{Code: "MAIL-INV", CreatedBy: poll1.Login.User.ID})
+			return "MAIL-INV"
+		}(),
+	}); err != nil {
+		t.Fatalf("注册 boundmail 失败: %v", err)
+	}
+	ghUserID.Store(3003)
+	ghLogin.Store("boundmail_gh")
+	ghEmail.Store("boundmail@example.com")
+	authzExistingEmail, _ := authSvc.StartGitHubOAuthAuthorize(ctx, testOrigin, "/dashboard")
+	cbEmail, err := authSvc.CompleteGitHubOAuthCallback(ctx, testOrigin, "code-2", authzExistingEmail.State, 0)
+	if err != nil || cbEmail.Action != "login" || cbEmail.Login.User.Username != "boundmail" {
+		t.Fatalf("已有已验证邮箱账号应免邀请码直接绑定登录: (%+v, %v)", cbEmail, err)
+	}
+
+	// 5. 禁用与归档账号应阻断会话解析与 GitHub 登录
+	ghUserID.Store(2002)
+	ghLogin.Store("newocto")
+	ghEmail.Store("newocto@example.com")
+	if _, err := users.SetDisabled(ctx, "newocto", true); err != nil {
+		t.Fatalf("禁用 newocto 失败: %v", err)
+	}
+	if _, err := authSvc.ResolveSession(ctx, completed.Token); !errors.Is(err, ErrAccountDisabled) {
+		t.Fatalf("已禁用用户在吊销前解析会话期望 ErrAccountDisabled，got %v", err)
+	}
+	if err := authSvc.RevokeUserSessions(ctx, completed.User.ID); err != nil {
+		t.Fatalf("吊销会话失败: %v", err)
+	}
+	if _, err := authSvc.ResolveSession(ctx, completed.Token); err == nil {
+		t.Fatal("吊销会话后历史会话应失效")
+	}
+	authzDisabled, _ := authSvc.StartGitHubOAuthAuthorize(ctx, testOrigin, "/dashboard")
+	var disabledErr *InputError
+	_, dErr := authSvc.CompleteGitHubOAuthCallback(ctx, testOrigin, "code-3", authzDisabled.State, 0)
+	if !errors.As(dErr, &disabledErr) || disabledErr.Status != 403 {
+		t.Fatalf("已禁用用户通过 GitHub 登录期望 403 InputError，got %v", dErr)
+	}
+
+	if _, err := users.SetArchived(ctx, "newocto", true); err != nil {
+		t.Fatalf("归档 newocto 失败: %v", err)
+	}
+	authzArchived, _ := authSvc.StartGitHubOAuthAuthorize(ctx, testOrigin, "/dashboard")
+	var archivedErr *InputError
+	_, aErr := authSvc.CompleteGitHubOAuthCallback(ctx, testOrigin, "code-4", authzArchived.State, 0)
+	if !errors.As(aErr, &archivedErr) || archivedErr.Status != 403 || archivedErr.Message == disabledErr.Message {
+		t.Fatalf("已归档用户通过 GitHub 登录期望独立 403 InputError，got %v", aErr)
+	}
+}
+
+func ptrString(s string) *string {
+	return &s
+}
+
+
 

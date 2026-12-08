@@ -34,6 +34,14 @@ type SessionStore interface {
 	SaveOAuthState(ctx context.Context, state, redirectPath string, ttl time.Duration) error
 	// ConsumeOAuthState 原子读取并删除 OAuth state，防止回调链接被二次兑换。
 	ConsumeOAuthState(ctx context.Context, state string) (string, error)
+	// SavePendingGitHubSignup 暂存待补充邀请码的 GitHub 首次建号授权快照，并清理历史失败计数。
+	SavePendingGitHubSignup(ctx context.Context, token, payload string, ttl time.Duration) error
+	// GetPendingGitHubSignup 只读读取待补充邀请码的 GitHub 授权快照；不存在或已过期时返回 ErrInvalidState。
+	GetPendingGitHubSignup(ctx context.Context, token string) (string, error)
+	// DeletePendingGitHubSignup 删除待补充邀请码的 GitHub 授权快照及失败计数。
+	DeletePendingGitHubSignup(ctx context.Context, token string) error
+	// RecordPendingGitHubSignupFailure 原子记录一次邀请码错误；达到 maxAttempts 上限时自动作废该凭证并返回 invalidated=true。
+	RecordPendingGitHubSignupFailure(ctx context.Context, token string, maxAttempts int, ttl time.Duration) (invalidated bool, err error)
 }
 
 type redisSessionStore struct {
@@ -71,6 +79,14 @@ func emailFailKey(email string) string {
 
 func oauthStateKey(state string) string {
 	return "tc:gh_state:" + state
+}
+
+func pendingGitHubSignupKey(token string) string {
+	return "tc:gh_signup:" + strings.TrimSpace(token)
+}
+
+func pendingGitHubSignupFailKey(token string) string {
+	return "tc:gh_signup_fail:" + strings.TrimSpace(token)
 }
 
 func (s *redisSessionStore) CreateSession(ctx context.Context, userID uint64, ttl time.Duration) (string, error) {
@@ -201,4 +217,74 @@ func (s *redisSessionStore) ConsumeOAuthState(ctx context.Context, state string)
 		return "", err
 	}
 	return redirectPath, nil
+}
+
+var recordPendingSignupFailScript = redis.NewScript(`
+local fails = redis.call("INCR", KEYS[2])
+redis.call("EXPIRE", KEYS[2], tonumber(ARGV[1]))
+if fails >= tonumber(ARGV[2]) then
+  redis.call("DEL", KEYS[1], KEYS[2])
+  return 1
+end
+return 0
+`)
+
+func (s *redisSessionStore) SavePendingGitHubSignup(ctx context.Context, token, payload string, ttl time.Duration) error {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return ErrInvalidState
+	}
+	pipe := s.client.TxPipeline()
+	pipe.Set(ctx, pendingGitHubSignupKey(trimmed), payload, ttl)
+	pipe.Del(ctx, pendingGitHubSignupFailKey(trimmed))
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+func (s *redisSessionStore) GetPendingGitHubSignup(ctx context.Context, token string) (string, error) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return "", ErrInvalidState
+	}
+	raw, err := s.client.Get(ctx, pendingGitHubSignupKey(trimmed)).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return "", ErrInvalidState
+		}
+		return "", err
+	}
+	return raw, nil
+}
+
+func (s *redisSessionStore) DeletePendingGitHubSignup(ctx context.Context, token string) error {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return nil
+	}
+	return s.client.Del(ctx, pendingGitHubSignupKey(trimmed), pendingGitHubSignupFailKey(trimmed)).Err()
+}
+
+func (s *redisSessionStore) RecordPendingGitHubSignupFailure(ctx context.Context, token string, maxAttempts int, ttl time.Duration) (bool, error) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return true, ErrInvalidState
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	ttlSeconds := int64(ttl / time.Second)
+	if ttlSeconds <= 0 {
+		ttlSeconds = 600
+	}
+	res, err := recordPendingSignupFailScript.Run(
+		ctx,
+		s.client,
+		[]string{pendingGitHubSignupKey(trimmed), pendingGitHubSignupFailKey(trimmed)},
+		ttlSeconds,
+		maxAttempts,
+	).Int()
+	if err != nil {
+		return false, err
+	}
+	return res == 1, nil
 }

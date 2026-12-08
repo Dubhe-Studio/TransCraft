@@ -174,6 +174,9 @@ const migrationUsers: AdminUser[] = [
     emailBound: true,
     hasPassword: false,
     github: null,
+    disabled: false,
+    archived: false,
+    archivedAt: '',
     createdAt: '2026-06-15T10:00:00+08:00',
   },
   {
@@ -188,6 +191,9 @@ const migrationUsers: AdminUser[] = [
     emailBound: true,
     hasPassword: false,
     github: null,
+    disabled: false,
+    archived: false,
+    archivedAt: '',
     createdAt: '2026-07-20T14:20:00+08:00',
   },
 ]
@@ -314,6 +320,8 @@ function applyMigratedComponent(
       namespace: compSeed.namespace,
       repoUrl: compSeed.repoUrl,
       branch: compSeed.branch,
+      pushMode: '',
+      prForkMode: '',
       forkOwner: '',
       forkBranch: '',
       fileMask: compSeed.fileMask,

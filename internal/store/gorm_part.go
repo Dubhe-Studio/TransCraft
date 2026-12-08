@@ -72,6 +72,8 @@ func (s *gormPartStore) Update(ctx context.Context, part *model.Part) error {
 		"namespace":     part.Namespace,
 		"repo_url":      part.RepoURL,
 		"branch":        part.Branch,
+		"push_mode":     part.PushMode,
+		"pr_fork_mode":  part.PRForkMode,
 		"fork_owner":    part.ForkOwner,
 		"fork_branch":   part.ForkBranch,
 		"file_mask":     part.FileMask,

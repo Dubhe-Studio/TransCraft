@@ -177,6 +177,37 @@ watch(() => props.partId, () => {
             {{ $t(`vcs.source_${status.tokenSource}`) }}
           </a-tag>
         </a-descriptions-item>
+        <a-descriptions-item :label="$t('vcs.effective_push_behavior')">
+          <a-space size="mini" wrap>
+            <a-tag :color="status.effectivePushMode === 'direct' ? 'green' : 'arcoblue'">
+              {{
+                status.effectivePushMode === 'direct'
+                  ? $t('vcs.mode_direct')
+                  : status.effectivePrUseFork
+                    ? $t('vcs.mode_pr_fork')
+                    : $t('vcs.mode_pr_same_repo')
+              }}
+            </a-tag>
+            <a-tag
+              size="small"
+              :color="(status.pushModeSource === 'part' || (status.effectivePushMode === 'pr' && status.prForkModeSource === 'part')) ? 'orange' : 'gray'"
+            >
+              {{
+                (status.pushModeSource === 'part' || (status.effectivePushMode === 'pr' && status.prForkModeSource === 'part'))
+                  ? $t('vcs.override_part')
+                  : $t('vcs.override_site')
+              }}
+            </a-tag>
+          </a-space>
+        </a-descriptions-item>
+        <a-descriptions-item v-if="status.effectivePushMode === 'pr'" :label="$t('vcs.effective_pr_target')">
+          <a-space size="mini" wrap>
+            <code>{{ status.effectivePrBranch }}</code>
+            <span v-if="status.effectivePrUseFork" class="vcs-panel__muted">
+              · {{ $t('part.fork_owner') }}: {{ status.effectiveForkOwner || $t('vcs.fork_owner_auto') }}
+            </span>
+          </a-space>
+        </a-descriptions-item>
         <a-descriptions-item :label="$t('vcs.pull_request')">
           <a-link v-if="status.pullRequestUrl" :href="status.pullRequestUrl" target="_blank" rel="noopener noreferrer">
             #{{ status.pullRequestNumber }} · {{ status.pullRequestUrl }}

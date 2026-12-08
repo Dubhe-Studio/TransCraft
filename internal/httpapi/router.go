@@ -53,17 +53,21 @@ func NewServer(address string, deps *Deps) *server.Hertz {
 	api.GET("/health", deps.Health)
 	api.GET("/languages", deps.Languages)
 	api.GET("/site/links", deps.GetSiteLinks)
+	api.GET("/site/announcements", deps.GetSiteAnnouncements)
 
 	if deps.Auth != nil {
 		api.GET("/auth/register-config", deps.RegisterConfig)
 		api.POST("/auth/email-code", deps.SendEmailCode)
 		api.POST("/auth/register", deps.Register)
 		api.POST("/auth/login", deps.Login)
+		api.POST("/auth/password-reset/code", deps.SendPasswordResetCode)
+		api.POST("/auth/password-reset", deps.ResetPassword)
 		api.GET("/auth/github/config", deps.GitHubPublicConfig)
 		api.POST("/auth/github/device/start", deps.GitHubDeviceStart)
 		api.POST("/auth/github/device/poll", deps.GitHubDevicePoll)
 		api.POST("/auth/github/oauth/authorize", deps.GitHubOAuthAuthorize)
 		api.POST("/auth/github/oauth/callback", deps.GitHubOAuthCallback)
+		api.POST("/auth/github/complete-signup", deps.GitHubCompleteSignup)
 
 		authed := api.Group("", deps.requireAuth)
 		authed.POST("/auth/logout", deps.Logout)
@@ -86,6 +90,8 @@ func NewServer(address string, deps *Deps) *server.Hertz {
 			adminGroup := authed.Group("/admin", deps.requireAdmin)
 			adminGroup.GET("/users", deps.AdminUsers)
 			adminGroup.PUT("/users/:username/role", deps.UpdateUserRole)
+			adminGroup.PUT("/users/:username/disabled", deps.UpdateUserDisabled)
+			adminGroup.PUT("/users/:username/archived", deps.UpdateUserArchived)
 			adminGroup.GET("/register-config", deps.AdminGetRegisterConfig)
 			adminGroup.PUT("/register-config", deps.AdminUpdateRegisterConfig)
 			adminGroup.GET("/invites", deps.ListInvites)
@@ -96,12 +102,17 @@ func NewServer(address string, deps *Deps) *server.Hertz {
 			adminGroup.PUT("/groups/:id", deps.UpdateSiteGroup)
 			adminGroup.DELETE("/groups/:id", deps.DeleteSiteGroup)
 			adminGroup.PUT("/site-links", deps.UpdateSiteLinks)
+			adminGroup.PUT("/announcements", deps.UpdateSiteAnnouncements)
 			adminGroup.GET("/github-auth", deps.AdminGetGitHubAuth)
 			adminGroup.PUT("/github-auth", deps.AdminUpdateGitHubAuth)
 			if deps.Mailer != nil {
 				adminGroup.GET("/smtp", deps.AdminGetSMTP)
 				adminGroup.PUT("/smtp", deps.AdminUpdateSMTP)
 				adminGroup.POST("/smtp/test", deps.AdminTestSMTP)
+			}
+			if deps.VCS != nil {
+				adminGroup.GET("/git-config", deps.AdminGetGitConfig)
+				adminGroup.PUT("/git-config", deps.AdminUpdateGitConfig)
 			}
 
 			if deps.Migrations != nil {

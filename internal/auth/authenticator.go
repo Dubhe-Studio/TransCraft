@@ -29,6 +29,15 @@ const (
 
 	emailCodeTTL  = 10 * time.Minute
 	oauthStateTTL = 10 * time.Minute
+
+	maxPendingSignupAttempts = 5
+)
+
+var (
+	// ErrAccountArchived 表示用户账号已被管理员归档，不再允许登录或维持会话。
+	ErrAccountArchived = errors.New("账号已归档")
+	// ErrAccountDisabled 表示用户账号已被管理员禁用，暂时无法登录或访问受保护接口。
+	ErrAccountDisabled = errors.New("账号已禁用")
 )
 
 // InputError 表示因参数非法、认证失败或状态失效导致的预期业务错误，携带目标 HTTP 状态码。
@@ -85,6 +94,13 @@ type BindEmailInput struct {
 	Password  string `json:"password"`
 }
 
+// ResetPasswordInput 封装通过邮箱验证码重置或首次设置本地密码的请求参数。
+type ResetPasswordInput struct {
+	Email       string `json:"email"`
+	EmailCode   string `json:"emailCode"`
+	NewPassword string `json:"newPassword"`
+}
+
 // GitHubPublicConfig 公开暴露给登录与注册页面的 GitHub 登录可用状态和认证模式。
 type GitHubPublicConfig struct {
 	Enabled  bool   `json:"enabled"`
@@ -119,11 +135,13 @@ type GitHubDeviceStart struct {
 	Interval        int    `json:"interval"`
 }
 
-// GitHubDevicePollResult 返回单次设备授权轮询结果，授权成功时附带站内登录会话。
+// GitHubDevicePollResult 返回单次设备授权轮询结果，授权成功时附带站内登录会话，需核销邀请码时返回 InviteToken。
 type GitHubDevicePollResult struct {
-	Status   string       `json:"status"`
-	Interval int          `json:"interval,omitempty"`
-	Login    *LoginResult `json:"login,omitempty"`
+	Status      string       `json:"status"`
+	Interval    int          `json:"interval,omitempty"`
+	Login       *LoginResult `json:"login,omitempty"`
+	InviteToken string       `json:"inviteToken,omitempty"`
+	GitHubLogin string       `json:"githubLogin,omitempty"`
 }
 
 // GitHubDeviceBindPollResult 返回设备授权绑定流程的单次轮询结果，成功时附带更新后的当前用户视图。
@@ -139,17 +157,23 @@ type GitHubOAuthAuthorizeResult struct {
 	State        string `json:"state"`
 }
 
-// GitHubOAuthCallbackResult 返回网页开放授权兑换后的动作类型（login/bind）、会话或用户视图与安全回跳路径。
+// GitHubOAuthCallbackResult 返回网页开放授权兑换后的动作类型（login/bind/invite_required）、会话或临时建号凭证与安全回跳路径。
 type GitHubOAuthCallbackResult struct {
 	Action       string      `json:"action"`
 	Login        LoginResult `json:"login"`
 	RedirectPath string      `json:"redirectPath"`
+	InviteToken  string      `json:"inviteToken,omitempty"`
+	GitHubLogin  string      `json:"githubLogin,omitempty"`
 }
 
 type storedGitHubConfig struct {
 	Enabled               bool   `json:"enabled"`
 	ClientID              string `json:"clientId"`
 	EncryptedClientSecret string `json:"encryptedClientSecret"`
+}
+
+type pendingGitHubSignupPayload struct {
+	User GitHubUser `json:"user"`
 }
 
 // Authenticator 聚合本地账号注册登录、会话校验以及 GitHub 双模式登录的业务逻辑。
@@ -411,6 +435,16 @@ func (a *Authenticator) Register(ctx context.Context, input RegisterInput) (*Log
 	}, nil
 }
 
+func ensureUserActiveForLogin(user *model.User) error {
+	if user.ArchivedAt != nil {
+		return &InputError{Status: 403, Message: "该账号已归档，无法登录"}
+	}
+	if user.Disabled {
+		return &InputError{Status: 403, Message: "该账号已被禁用，请联系管理员"}
+	}
+	return nil
+}
+
 // Login 验证账号与口令并返回新签发的会话。
 func (a *Authenticator) Login(ctx context.Context, account, password string) (*LoginResult, error) {
 	trimmed := strings.TrimSpace(account)
@@ -424,8 +458,11 @@ func (a *Authenticator) Login(ctx context.Context, account, password string) (*L
 		}
 		return nil, err
 	}
+	if err := ensureUserActiveForLogin(user); err != nil {
+		return nil, err
+	}
 	if user.PasswordHash == "" {
-		return nil, &InputError{Status: 400, Message: "该账号尚未设置本地密码，请使用 GitHub 登录"}
+		return nil, &InputError{Status: 400, Message: "该账号尚未设置本地密码，请使用 GitHub 登录或通过邮箱验证码设置密码"}
 	}
 	if !VerifyPassword(password, user.PasswordHash) {
 		return nil, &InputError{Status: 401, Message: "账号或密码错误"}
@@ -446,6 +483,90 @@ func (a *Authenticator) Login(ctx context.Context, account, password string) (*L
 
 func bindEmailCodeKey(userID uint64, email string) string {
 	return fmt.Sprintf("bind:%d:%s", userID, email)
+}
+
+func resetPasswordCodeKey(email string) string {
+	return "reset:" + email
+}
+
+// SendPasswordResetCode 向绑定了真实邮箱的活跃账号发送一次性密码重置/首次设置验证码。
+func (a *Authenticator) SendPasswordResetCode(ctx context.Context, rawEmail string) error {
+	email, err := validateEmailAddress(rawEmail)
+	if err != nil {
+		return err
+	}
+	if IsPlaceholderEmail(email) {
+		return &InputError{Status: 400, Message: "系统占位邮箱不支持通过验证码设置密码，请使用 GitHub 登录或联系管理员"}
+	}
+	user, err := a.users.FindByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return &InputError{Status: 404, Message: "该邮箱尚未绑定任何站内账号"}
+		}
+		return err
+	}
+	if user.ArchivedAt != nil {
+		return &InputError{Status: 403, Message: "该账号已归档，无法重置密码"}
+	}
+	if user.Disabled {
+		return &InputError{Status: 403, Message: "该账号已被禁用，无法重置密码"}
+	}
+	code, err := generateSixDigitCode()
+	if err != nil {
+		return err
+	}
+	if err := a.sessions.SaveEmailCode(ctx, resetPasswordCodeKey(email), code, emailCodeTTL); err != nil {
+		return fmt.Errorf("保存密码重置验证码失败: %w", err)
+	}
+	if err := a.sender.SendEmailCode(ctx, email, code); err != nil {
+		return fmt.Errorf("发送密码重置验证码失败: %w", err)
+	}
+	return nil
+}
+
+// ResetPassword 校验邮箱验证码后更新账号口令哈希，并立即吊销该账号的所有存量会话。
+func (a *Authenticator) ResetPassword(ctx context.Context, input ResetPasswordInput) error {
+	email, err := validateEmailAddress(input.Email)
+	if err != nil {
+		return err
+	}
+	if IsPlaceholderEmail(email) {
+		return &InputError{Status: 400, Message: "系统占位邮箱不支持通过验证码设置密码，请使用 GitHub 登录或联系管理员"}
+	}
+	if len(input.NewPassword) < 6 {
+		return &InputError{Status: 400, Message: "新密码长度至少为 6 位"}
+	}
+	if strings.TrimSpace(input.EmailCode) == "" {
+		return &InputError{Status: 400, Message: "请填写邮箱验证码"}
+	}
+	user, err := a.users.FindByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return &InputError{Status: 404, Message: "该邮箱尚未绑定任何站内账号"}
+		}
+		return err
+	}
+	if user.ArchivedAt != nil {
+		return &InputError{Status: 403, Message: "该账号已归档，无法重置密码"}
+	}
+	if user.Disabled {
+		return &InputError{Status: 403, Message: "该账号已被禁用，无法重置密码"}
+	}
+	ok, err := a.sessions.VerifyAndConsumeEmailCode(ctx, resetPasswordCodeKey(email), input.EmailCode)
+	if err != nil {
+		return fmt.Errorf("校验密码重置验证码失败: %w", err)
+	}
+	if !ok {
+		return &InputError{Status: 400, Message: "邮箱验证码无效或已过期"}
+	}
+	hash, err := HashPassword(input.NewPassword)
+	if err != nil {
+		return err
+	}
+	if err := a.users.UpdatePasswordHash(ctx, user.ID, hash); err != nil {
+		return err
+	}
+	return a.sessions.DeleteUserSessions(ctx, user.ID, "")
 }
 
 // SendBindEmailCode 向待绑定的真实邮箱发送一次性验证码，并将状态绑定到当前用户 ID。
@@ -545,7 +666,7 @@ func (a *Authenticator) BindEmail(ctx context.Context, userID uint64, currentTok
 	return &view, nil
 }
 
-// ResolveSession 根据 Bearer 令牌读取当前有效用户信息。
+// ResolveSession 根据 Bearer 令牌读取当前有效用户信息，并拦截已归档或已禁用账号。
 func (a *Authenticator) ResolveSession(ctx context.Context, token string) (*model.User, error) {
 	uid, err := a.sessions.GetSessionUserID(ctx, token)
 	if err != nil {
@@ -555,7 +676,18 @@ func (a *Authenticator) ResolveSession(ctx context.Context, token string) (*mode
 	if err != nil {
 		return nil, err
 	}
+	if user.ArchivedAt != nil {
+		return nil, ErrAccountArchived
+	}
+	if user.Disabled {
+		return nil, ErrAccountDisabled
+	}
 	return user, nil
+}
+
+// RevokeUserSessions 吊销指定用户的全部存量会话令牌。
+func (a *Authenticator) RevokeUserSessions(ctx context.Context, userID uint64) error {
+	return a.sessions.DeleteUserSessions(ctx, userID, "")
 }
 
 // Logout 使当前请求携带的会话令牌失效。
@@ -737,9 +869,16 @@ func (a *Authenticator) PollGitHubDeviceFlow(ctx context.Context, deviceCode str
 		if err != nil {
 			return nil, err
 		}
-		login, err := a.loginWithGitHubUser(ctx, ghUser)
+		login, inviteToken, err := a.loginWithGitHubUser(ctx, ghUser)
 		if err != nil {
 			return nil, err
+		}
+		if inviteToken != "" {
+			return &GitHubDevicePollResult{
+				Status:      "invite_required",
+				InviteToken: inviteToken,
+				GitHubLogin: ghUser.Login,
+			}, nil
 		}
 		return &GitHubDevicePollResult{
 			Status: "authorized",
@@ -1000,9 +1139,17 @@ func (a *Authenticator) CompleteGitHubOAuthCallback(ctx context.Context, origin,
 		}, nil
 	}
 
-	login, err := a.loginWithGitHubUser(ctx, ghUser)
+	login, inviteToken, err := a.loginWithGitHubUser(ctx, ghUser)
 	if err != nil {
 		return nil, err
+	}
+	if inviteToken != "" {
+		return &GitHubOAuthCallbackResult{
+			Action:       "invite_required",
+			RedirectPath: SafeRedirectPath(payload.RedirectPath),
+			InviteToken:  inviteToken,
+			GitHubLogin:  ghUser.Login,
+		}, nil
 	}
 	return &GitHubOAuthCallbackResult{
 		Action:       "login",
@@ -1092,24 +1239,31 @@ func (a *Authenticator) UnbindGitHub(ctx context.Context, userID uint64) (*UserV
 	return &view, nil
 }
 
-func (a *Authenticator) loginWithGitHubUser(ctx context.Context, ghUser *GitHubUser) (*LoginResult, error) {
+func (a *Authenticator) findAndLinkExistingGitHubUser(ctx context.Context, ghUser *GitHubUser) (*model.User, error) {
 	user, err := a.users.FindByIdentity(ctx, "github", ghUser.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
 	ghAvatar := strings.TrimSpace(ghUser.AvatarURL)
 	if user != nil {
+		if activeErr := ensureUserActiveForLogin(user); activeErr != nil {
+			return nil, activeErr
+		}
 		if updateErr := a.users.UpdateIdentity(ctx, user.ID, "github", ghUser.Login, ghAvatar); updateErr != nil && !errors.Is(updateErr, store.ErrNotFound) {
 			return nil, updateErr
 		}
+		return user, nil
 	}
 
-	if user == nil && ghUser.Email != "" && ghUser.EmailVerified {
+	if ghUser.Email != "" && ghUser.EmailVerified {
 		existing, findErr := a.users.FindByEmail(ctx, strings.ToLower(ghUser.Email))
 		if findErr != nil && !errors.Is(findErr, store.ErrNotFound) {
 			return nil, findErr
 		}
 		if existing != nil {
+			if activeErr := ensureUserActiveForLogin(existing); activeErr != nil {
+				return nil, activeErr
+			}
 			boundIdent, idErr := a.users.FindIdentityByUser(ctx, existing.ID, "github")
 			if idErr != nil && !errors.Is(idErr, store.ErrNotFound) {
 				return nil, idErr
@@ -1135,18 +1289,13 @@ func (a *Authenticator) loginWithGitHubUser(ctx context.Context, ghUser *GitHubU
 					return nil, updateErr
 				}
 			}
-			user = existing
+			return existing, nil
 		}
 	}
+	return nil, nil
+}
 
-	if user == nil {
-		created, createErr := a.createUserForGitHub(ctx, ghUser)
-		if createErr != nil {
-			return nil, createErr
-		}
-		user = created
-	}
-
+func (a *Authenticator) issueLoginResult(ctx context.Context, user *model.User) (*LoginResult, error) {
 	token, err := a.sessions.CreateSession(ctx, user.ID, a.sessionTTL)
 	if err != nil {
 		return nil, err
@@ -1161,7 +1310,112 @@ func (a *Authenticator) loginWithGitHubUser(ctx context.Context, ghUser *GitHubU
 	}, nil
 }
 
-func (a *Authenticator) createUserForGitHub(ctx context.Context, ghUser *GitHubUser) (*model.User, error) {
+func (a *Authenticator) loginWithGitHubUser(ctx context.Context, ghUser *GitHubUser) (*LoginResult, string, error) {
+	user, err := a.findAndLinkExistingGitHubUser(ctx, ghUser)
+	if err != nil {
+		return nil, "", err
+	}
+	if user == nil {
+		requireInvite, cfgErr := a.RegisterInviteRequired(ctx)
+		if cfgErr != nil {
+			return nil, "", cfgErr
+		}
+		total, cntErr := a.users.Count(ctx)
+		if cntErr != nil {
+			return nil, "", cntErr
+		}
+		if requireInvite && total > 0 {
+			inviteToken, tokErr := randomHexToken(24)
+			if tokErr != nil {
+				return nil, "", tokErr
+			}
+			payloadBytes, mErr := json.Marshal(pendingGitHubSignupPayload{User: *ghUser})
+			if mErr != nil {
+				return nil, "", mErr
+			}
+			if saveErr := a.sessions.SavePendingGitHubSignup(ctx, inviteToken, string(payloadBytes), oauthStateTTL); saveErr != nil {
+				return nil, "", fmt.Errorf("保存 GitHub 临时注册状态失败: %w", saveErr)
+			}
+			return nil, inviteToken, nil
+		}
+		created, createErr := a.createUserForGitHub(ctx, ghUser, "", false)
+		if createErr != nil {
+			return nil, "", createErr
+		}
+		user = created
+	}
+
+	res, err := a.issueLoginResult(ctx, user)
+	if err != nil {
+		return nil, "", err
+	}
+	return res, "", nil
+}
+
+// CompleteGitHubSignup 校验临时授权凭证并原子消费邀请码，完成首次 GitHub 登录的用户注册与登录。
+func (a *Authenticator) CompleteGitHubSignup(ctx context.Context, inviteToken, inviteCode string) (*LoginResult, error) {
+	token := strings.TrimSpace(inviteToken)
+	if token == "" {
+		return nil, &InputError{Status: 400, Message: "缺少 GitHub 临时授权凭证，请重新使用 GitHub 登录"}
+	}
+	raw, err := a.sessions.GetPendingGitHubSignup(ctx, token)
+	if err != nil {
+		if errors.Is(err, ErrInvalidState) {
+			return nil, &InputError{Status: 400, Message: "GitHub 授权已过期或已失效，请重新使用 GitHub 登录"}
+		}
+		return nil, err
+	}
+	var payload pendingGitHubSignupPayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		log.Printf("[auth] 解析 GitHub 临时注册载荷失败: %v", err)
+		return nil, &InputError{Status: 400, Message: "GitHub 临时授权状态无效，请重新登录"}
+	}
+
+	existing, err := a.findAndLinkExistingGitHubUser(ctx, &payload.User)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		if delErr := a.sessions.DeletePendingGitHubSignup(ctx, token); delErr != nil {
+			log.Printf("[auth] 清理存量用户临时注册凭证失败: %v", delErr)
+		}
+		return a.issueLoginResult(ctx, existing)
+	}
+
+	requireInvite, err := a.RegisterInviteRequired(ctx)
+	if err != nil {
+		return nil, err
+	}
+	total, err := a.users.Count(ctx)
+	if err != nil {
+		return nil, err
+	}
+	needInvite := requireInvite && total > 0
+	if needInvite && strings.TrimSpace(inviteCode) == "" {
+		return nil, &InputError{Status: 400, Message: "当前站点已开启邀请码注册，请填写邀请码"}
+	}
+
+	created, err := a.createUserForGitHub(ctx, &payload.User, inviteCode, needInvite)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidInvite) {
+			invalidated, recErr := a.sessions.RecordPendingGitHubSignupFailure(ctx, token, maxPendingSignupAttempts, oauthStateTTL)
+			if recErr != nil {
+				return nil, recErr
+			}
+			if invalidated {
+				return nil, &InputError{Status: 400, Message: "邀请码错误次数过多，请重新使用 GitHub 授权"}
+			}
+			return nil, &InputError{Status: 400, Message: "邀请码无效或已被使用"}
+		}
+		return nil, err
+	}
+	if delErr := a.sessions.DeletePendingGitHubSignup(ctx, token); delErr != nil {
+		log.Printf("[auth] 清理已完成注册的 GitHub 临时凭证失败: %v", delErr)
+	}
+	return a.issueLoginResult(ctx, created)
+}
+
+func (a *Authenticator) createUserForGitHub(ctx context.Context, ghUser *GitHubUser, inviteCode string, requireInvite bool) (*model.User, error) {
 	baseUsername := strings.TrimSpace(ghUser.Login)
 	if baseUsername == "" {
 		baseUsername = "github-" + ghUser.ID
@@ -1205,7 +1459,7 @@ func (a *Authenticator) createUserForGitHub(ctx context.Context, ghUser *GitHubU
 			ExternalLogin:     ghUser.Login,
 			ExternalAvatarURL: strings.TrimSpace(ghUser.AvatarURL),
 		}
-		err := a.users.CreateWithIdentity(ctx, user, identity)
+		err := a.users.CreateWithIdentityAndInvite(ctx, user, identity, inviteCode, requireInvite)
 		if err == nil {
 			return user, nil
 		}

@@ -128,6 +128,51 @@ func (d *Deps) GitHubOAuthAuthorize(ctx context.Context, c *app.RequestContext) 
 	c.JSON(consts.StatusOK, res)
 }
 
+func (d *Deps) SendPasswordResetCode(ctx context.Context, c *app.RequestContext) {
+	var body struct {
+		Email string `json:"email"`
+	}
+	if err := c.BindJSON(&body); err != nil {
+		respondError(c, consts.StatusBadRequest, "请求参数格式错误")
+		return
+	}
+	if err := d.Auth.SendPasswordResetCode(ctx, body.Email); err != nil {
+		handleDomainError(c, "发送密码重置验证码", err)
+		return
+	}
+	c.Status(consts.StatusNoContent)
+}
+
+func (d *Deps) ResetPassword(ctx context.Context, c *app.RequestContext) {
+	var body auth.ResetPasswordInput
+	if err := c.BindJSON(&body); err != nil {
+		respondError(c, consts.StatusBadRequest, "请求参数格式错误")
+		return
+	}
+	if err := d.Auth.ResetPassword(ctx, body); err != nil {
+		handleDomainError(c, "重置登录密码", err)
+		return
+	}
+	c.Status(consts.StatusNoContent)
+}
+
+func (d *Deps) GitHubCompleteSignup(ctx context.Context, c *app.RequestContext) {
+	var body struct {
+		InviteToken string `json:"inviteToken"`
+		InviteCode  string `json:"inviteCode"`
+	}
+	if err := c.BindJSON(&body); err != nil {
+		respondError(c, consts.StatusBadRequest, "请求参数格式错误")
+		return
+	}
+	res, err := d.Auth.CompleteGitHubSignup(ctx, body.InviteToken, body.InviteCode)
+	if err != nil {
+		handleDomainError(c, "补充邀请码完成 GitHub 注册", err)
+		return
+	}
+	c.JSON(consts.StatusOK, res)
+}
+
 func (d *Deps) GitHubOAuthCallback(ctx context.Context, c *app.RequestContext) {
 	var body struct {
 		Code  string `json:"code"`
@@ -141,6 +186,10 @@ func (d *Deps) GitHubOAuthCallback(ctx context.Context, c *app.RequestContext) {
 	if token := parseBearerToken(c); token != "" {
 		user, err := d.Auth.ResolveSession(ctx, token)
 		if err != nil {
+			if errors.Is(err, auth.ErrAccountArchived) || errors.Is(err, auth.ErrAccountDisabled) {
+				respondError(c, consts.StatusUnauthorized, "登录状态已失效，请重新登录")
+				return
+			}
 			if !errors.Is(err, auth.ErrInvalidState) && !errors.Is(err, store.ErrNotFound) {
 				handleDomainError(c, "解析当前登录会话", err)
 				return

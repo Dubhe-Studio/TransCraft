@@ -278,6 +278,10 @@ func (d *Deps) PublicProfile(ctx context.Context, c *app.RequestContext) {
 		handleDomainError(c, "读取用户公开主页", err)
 		return
 	}
+	if user.ArchivedAt != nil {
+		respondError(c, consts.StatusNotFound, "用户不存在")
+		return
+	}
 	avatarURL := strings.TrimSpace(user.AvatarURL)
 	if avatarURL == "" {
 		ident, idErr := d.Users.FindIdentityByUser(ctx, user.ID, "github")

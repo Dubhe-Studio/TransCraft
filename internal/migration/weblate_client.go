@@ -39,6 +39,7 @@ type WeblateComponent struct {
 	URL                string `json:"url"`
 	TranslationsURL    string `json:"translations_url"`
 	IsGlossary         bool   `json:"is_glossary"`
+	FileFormat         string `json:"file_format"`
 	Repo               string `json:"repo"`
 	Branch             string `json:"branch"`
 	FileMask           string `json:"filemask"`

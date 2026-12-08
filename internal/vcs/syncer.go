@@ -39,20 +39,23 @@ type SyncerOptions struct {
 	AuthorName      string
 	AuthorEmail     string
 	SiteGitHubToken string
+	Admin           store.AdminStore
 	AllowLocalRepo  bool
 	ForkURLResolver func(upstreamURL, forkOwner string) (string, error)
 }
 
 // PartSyncer 负责协调部品仓库工作区、Redis 分布式锁、拉取导入与推送发 PR 流程。
 type PartSyncer struct {
-	projects store.ProjectStore
-	parts    store.PartStore
-	trans    store.TranslationStore
-	cipher   secret.Cipher
-	redis    *redis.Client
-	git      GitRunner
-	prHost   PullRequestHost
-	opts     SyncerOptions
+	projects                  store.ProjectStore
+	parts                     store.PartStore
+	trans                     store.TranslationStore
+	admin                     store.AdminStore
+	cipher                    secret.Cipher
+	redis                     *redis.Client
+	git                       GitRunner
+	prHost                    PullRequestHost
+	opts                      SyncerOptions
+	forkURLResolverCustomized bool
 
 	mu        sync.Mutex
 	partLocks map[uint64]*sync.Mutex
@@ -78,19 +81,22 @@ func NewPartSyncer(
 	if opts.AuthorEmail == "" {
 		opts.AuthorEmail = "bot@transcraft.local"
 	}
+	customizedForkResolver := opts.ForkURLResolver != nil
 	if opts.ForkURLResolver == nil {
 		opts.ForkURLResolver = BuildForkRepoURL
 	}
 	return &PartSyncer{
-		projects:  projects,
-		parts:     parts,
-		trans:     trans,
-		cipher:    cipher,
-		redis:     redisClient,
-		git:       gitRunner,
-		prHost:    prHost,
-		opts:      opts,
-		partLocks: make(map[uint64]*sync.Mutex),
+		projects:                  projects,
+		parts:                     parts,
+		trans:                     trans,
+		admin:                     opts.Admin,
+		cipher:                    cipher,
+		redis:                     redisClient,
+		git:                       gitRunner,
+		prHost:                    prHost,
+		opts:                      opts,
+		forkURLResolverCustomized: customizedForkResolver,
+		partLocks:                 make(map[uint64]*sync.Mutex),
 	}
 }
 
@@ -142,7 +148,7 @@ func (s *PartSyncer) lockPart(ctx context.Context, partID uint64) (func(), error
 	}, nil
 }
 
-func (s *PartSyncer) resolveToken(proj *model.Project, part *model.Part) (token string, source string, err error) {
+func (s *PartSyncer) resolveToken(ctx context.Context, proj *model.Project, part *model.Part) (token string, source string, err error) {
 	if strings.TrimSpace(part.GitHubTokenEncrypted) != "" {
 		plain, decErr := s.cipher.Decrypt(part.GitHubTokenEncrypted)
 		if decErr != nil {
@@ -161,8 +167,16 @@ func (s *PartSyncer) resolveToken(proj *model.Project, part *model.Part) (token 
 			return strings.TrimSpace(plain), "project", nil
 		}
 	}
-	if strings.TrimSpace(s.opts.SiteGitHubToken) != "" {
-		return strings.TrimSpace(s.opts.SiteGitHubToken), "site", nil
+	siteMeta, siteErr := s.readSiteGitConfigMeta(ctx)
+	if siteErr != nil {
+		return "", "", siteErr
+	}
+	siteToken, decErr := s.decryptSiteToken(siteMeta)
+	if decErr != nil {
+		return "", "", decErr
+	}
+	if siteToken != "" {
+		return siteToken, "site", nil
 	}
 	return "", "none", nil
 }
@@ -173,7 +187,7 @@ func (s *PartSyncer) VerifyWebhookSignature(ctx context.Context, part *model.Par
 	if err != nil {
 		return false, err
 	}
-	tok, _, err := s.resolveToken(proj, part)
+	tok, _, err := s.resolveToken(ctx, proj, part)
 	if err != nil {
 		return false, err
 	}
@@ -222,12 +236,25 @@ func (s *PartSyncer) buildStatus(ctx context.Context, proj *model.Project, part 
 	if err != nil {
 		return SyncStatus{}, err
 	}
-	tok, source, tokErr := s.resolveToken(proj, part)
+	tok, source, tokErr := s.resolveToken(ctx, proj, part)
 	if tokErr != nil {
 		log.Printf("[vcs] 查询部件 %d 状态时解析令牌失败: %v", part.ID, tokErr)
 		source = "none"
 		tok = ""
 	}
+	siteMeta, siteErr := s.readSiteGitConfigMeta(ctx)
+	if siteErr != nil {
+		log.Printf("[vcs] 查询部件 %d 状态时读取全局 Git 配置失败: %v", part.ID, siteErr)
+		siteMeta = siteGitConfigMeta{
+			source:         "file",
+			authorName:     s.opts.AuthorName,
+			authorEmail:    s.opts.AuthorEmail,
+			pushMode:       PushModeDirect,
+			prUseFork:      false,
+			prBranchPrefix: DefaultPRBranchPrefix,
+		}
+	}
+	behavior := resolvePushBehavior(siteMeta, part)
 	hasToken := tok != ""
 	lastAt := ""
 	if part.LastSyncedAt != nil && !part.LastSyncedAt.IsZero() {
@@ -237,8 +264,16 @@ func (s *PartSyncer) buildStatus(ctx context.Context, proj *model.Project, part 
 		PartID:              part.ID,
 		RepoURL:             part.RepoURL,
 		Branch:              part.Branch,
+		PushMode:            part.PushMode,
+		PRForkMode:          part.PRForkMode,
 		ForkOwner:           part.ForkOwner,
 		ForkBranch:          part.ForkBranch,
+		EffectivePushMode:   behavior.effectivePushMode,
+		PushModeSource:      behavior.pushModeSource,
+		EffectivePRUseFork:  behavior.effectivePRUseFork,
+		PRForkModeSource:    behavior.prForkModeSource,
+		EffectiveForkOwner:  behavior.effectiveForkOwner,
+		EffectivePRBranch:   behavior.effectivePRBranch,
 		LastSyncedCommit:    part.LastSyncedCommit,
 		LastSyncedAt:        lastAt,
 		LastSyncStatus:      part.LastSyncStatus,
@@ -364,7 +399,7 @@ func (s *PartSyncer) PullPart(ctx context.Context, partID uint64) (*SyncResult, 
 	if err != nil {
 		return failAndSave(err)
 	}
-	token, _, err := s.resolveToken(proj, part)
+	token, _, err := s.resolveToken(ctx, proj, part)
 	if err != nil {
 		return failAndSave(err)
 	}
@@ -518,10 +553,15 @@ func (s *PartSyncer) PushPart(ctx context.Context, partID uint64, actor *model.U
 	if err != nil {
 		return failAndSave(err)
 	}
-	token, _, err := s.resolveToken(proj, part)
+	token, _, err := s.resolveToken(ctx, proj, part)
 	if err != nil {
 		return failAndSave(err)
 	}
+	siteMeta, err := s.readSiteGitConfigMeta(ctx)
+	if err != nil {
+		return failAndSave(err)
+	}
+	behavior := resolvePushBehavior(siteMeta, part)
 	if !s.opts.AllowLocalRepo && token == "" {
 		return failAndSave(errors.New("推送远程 Git 仓库前请先配置部件、项目或站点级访问令牌"))
 	}
@@ -630,53 +670,104 @@ func (s *PartSyncer) PushPart(ctx context.Context, partID uint64, actor *model.U
 			msgBuilder.WriteByte('\n')
 			msgBuilder.WriteString(line)
 		}
-		if _, cErr := s.git.CommitAll(ctx, workDir, s.opts.AuthorName, s.opts.AuthorEmail, msgBuilder.String()); cErr != nil {
+		if _, cErr := s.git.CommitAll(ctx, workDir, siteMeta.authorName, siteMeta.authorEmail, msgBuilder.String()); cErr != nil {
 			return failAndSave(cErr)
 		}
 	}
 
 	prURL := part.PullRequestURL
 	prNumber := part.PullRequestNumber
-	if strings.TrimSpace(part.ForkOwner) == "" {
+	if behavior.effectivePushMode == PushModeDirect {
 		if pushErr := s.git.Push(ctx, workDir, repoURL, branch, branch, "", token); pushErr != nil {
 			return failAndSave(pushErr)
 		}
+		prURL = ""
+		prNumber = 0
 	} else {
-		targetBranch := strings.TrimSpace(part.ForkBranch)
-		if targetBranch == "" {
-			targetBranch = branch
-		}
-		validTargetBranch, bErr := ValidateBranchName(targetBranch)
+		validTargetBranch, bErr := ValidateBranchName(behavior.effectivePRBranch)
 		if bErr != nil {
 			return failAndSave(bErr)
 		}
-		forkURL, fErr := s.opts.ForkURLResolver(repoURL, part.ForkOwner)
-		if fErr != nil {
-			return failAndSave(fErr)
-		}
-		// 若此前 PR 分支已存在提交，先取远端尖端并以 force-with-lease 更新专用 Fork 分支，避免二次推送失败
-		expectedTip, tipErr := s.git.FetchRemoteTip(ctx, workDir, forkURL, validTargetBranch, token)
-		if tipErr != nil {
-			return failAndSave(tipErr)
-		}
-		if pushErr := s.git.Push(ctx, workDir, forkURL, branch, validTargetBranch, expectedTip, token); pushErr != nil {
-			return failAndSave(pushErr)
-		}
-		if s.prHost != nil {
-			if owner, repo, ok := ParseGitHubRepo(repoURL); ok {
-				pr, prErr := s.prHost.EnsurePullRequest(ctx, token, PullRequestSpec{
-					Owner: owner,
-					Repo:  repo,
-					Head:  fmt.Sprintf("%s:%s", strings.TrimSpace(part.ForkOwner), validTargetBranch),
-					Base:  branch,
-					Title: fmt.Sprintf("Update %s (%s) translations via TransCraft", proj.Name, part.Name),
-					Body:  fmt.Sprintf("Automated translation synchronization for `%s/%s` (%s).", proj.Slug, part.Slug, strings.Join(touchedLangs, ", ")),
-				})
-				if prErr != nil {
-					return failAndSave(prErr)
+		if !behavior.effectivePRUseFork {
+			if validTargetBranch == branch {
+				return failAndSave(errors.New("同仓库 PR 模式下，目标 PR 分支不能与基础分支相同"))
+			}
+			expectedTip, tipErr := s.git.FetchRemoteTip(ctx, workDir, repoURL, validTargetBranch, token)
+			if tipErr != nil {
+				return failAndSave(tipErr)
+			}
+			if pushErr := s.git.Push(ctx, workDir, repoURL, branch, validTargetBranch, expectedTip, token); pushErr != nil {
+				return failAndSave(pushErr)
+			}
+			if s.prHost != nil {
+				if owner, repo, ok := ParseGitHubRepo(repoURL); ok {
+					pr, prErr := s.prHost.EnsurePullRequest(ctx, token, PullRequestSpec{
+						Owner: owner,
+						Repo:  repo,
+						Head:  validTargetBranch,
+						Base:  branch,
+						Title: fmt.Sprintf("Update %s (%s) translations via TransCraft", proj.Name, part.Name),
+						Body:  fmt.Sprintf("Automated translation synchronization for `%s/%s` (%s).", proj.Slug, part.Slug, strings.Join(touchedLangs, ", ")),
+					})
+					if prErr != nil {
+						return failAndSave(prErr)
+					}
+					prURL = pr.URL
+					prNumber = pr.Number
 				}
-				prURL = pr.URL
-				prNumber = pr.Number
+			}
+		} else {
+			forkOwner := strings.TrimSpace(behavior.effectiveForkOwner)
+			var (
+				forkURL string
+				fErr    error
+			)
+			if owner, repo, ok := ParseGitHubRepo(repoURL); ok && s.prHost != nil {
+				forkInfo, fkErr := s.prHost.EnsureFork(ctx, token, owner, repo, forkOwner)
+				if fkErr != nil {
+					return failAndSave(fkErr)
+				}
+				forkOwner = strings.TrimSpace(forkInfo.Owner)
+				if s.forkURLResolverCustomized {
+					forkURL, fErr = s.opts.ForkURLResolver(repoURL, forkOwner)
+				} else if strings.TrimSpace(forkInfo.CloneURL) != "" {
+					forkURL = strings.TrimSpace(forkInfo.CloneURL)
+				} else {
+					forkURL, fErr = s.opts.ForkURLResolver(repoURL, forkOwner)
+				}
+			} else {
+				if forkOwner == "" {
+					return failAndSave(errors.New("请配置 Fork 所有者或启用 GitHub 自动 Fork"))
+				}
+				forkURL, fErr = s.opts.ForkURLResolver(repoURL, forkOwner)
+			}
+			if fErr != nil {
+				return failAndSave(fErr)
+			}
+			// 若此前 Fork PR 分支已存在提交，先取远端尖端并以 force-with-lease 更新，避免二次推送失败
+			expectedTip, tipErr := s.git.FetchRemoteTip(ctx, workDir, forkURL, validTargetBranch, token)
+			if tipErr != nil {
+				return failAndSave(tipErr)
+			}
+			if pushErr := s.git.Push(ctx, workDir, forkURL, branch, validTargetBranch, expectedTip, token); pushErr != nil {
+				return failAndSave(pushErr)
+			}
+			if s.prHost != nil {
+				if owner, repo, ok := ParseGitHubRepo(repoURL); ok {
+					pr, prErr := s.prHost.EnsurePullRequest(ctx, token, PullRequestSpec{
+						Owner: owner,
+						Repo:  repo,
+						Head:  fmt.Sprintf("%s:%s", forkOwner, validTargetBranch),
+						Base:  branch,
+						Title: fmt.Sprintf("Update %s (%s) translations via TransCraft", proj.Name, part.Name),
+						Body:  fmt.Sprintf("Automated translation synchronization for `%s/%s` (%s).", proj.Slug, part.Slug, strings.Join(touchedLangs, ", ")),
+					})
+					if prErr != nil {
+						return failAndSave(prErr)
+					}
+					prURL = pr.URL
+					prNumber = pr.Number
+				}
 			}
 		}
 	}

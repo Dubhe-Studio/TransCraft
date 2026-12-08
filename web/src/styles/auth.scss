@@ -62,3 +62,52 @@
     flex: 1;
   }
 }
+
+.auth-card__hint {
+  margin-bottom: 16px;
+}
+
+.auth-login-links {
+  display: flex;
+  justify-content: flex-end;
+  margin: -4px 0 12px;
+  font-size: 13px;
+
+  a {
+    color: rgb(var(--primary-6));
+    text-decoration: none;
+
+    &:hover {
+      text-decoration: underline;
+    }
+  }
+}
+
+.auth-card__announcement {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-border-2);
+
+  &-box {
+    padding: 12px 14px;
+    border-radius: 6px;
+    background-color: var(--color-fill-1);
+    border: 1px solid var(--color-border-2);
+  }
+
+  &-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--color-text-1);
+    margin-bottom: 6px;
+  }
+
+  &-body {
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--color-text-2);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+}
+

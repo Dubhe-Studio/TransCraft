@@ -61,6 +61,8 @@ type UserStore interface {
 	Create(ctx context.Context, user *model.User) error
 	// CreateWithIdentity 在单事务内创建账号并同时绑定外部身份，避免孤儿账号残留。
 	CreateWithIdentity(ctx context.Context, user *model.User, identity *model.UserIdentity) error
+	// CreateWithIdentityAndInvite 在单事务内原子校验并消费邀请码（全站首个账号豁免）、创建账号并绑定外部身份。
+	CreateWithIdentityAndInvite(ctx context.Context, user *model.User, identity *model.UserIdentity, inviteCode string, requireInvite bool) error
 	// CreateWithInvite 在单事务内原子校验并消费邀请码，同时创建账号。
 	CreateWithInvite(ctx context.Context, user *model.User, inviteCode string, requireInvite bool) error
 	// FindByID 按主键查询用户。
@@ -91,11 +93,15 @@ type UserStore interface {
 	UpdateEmailAndPassword(ctx context.Context, userID uint64, email, passwordHash string) (*model.User, error)
 	// UpdatePasswordHash 覆盖保存新口令的 Argon2id 哈希摘要。
 	UpdatePasswordHash(ctx context.Context, userID uint64, passwordHash string) error
-	// UpdateRole 在事务内调整用户角色，并保护全站最后一名所有者不被降级。
+	// UpdateRole 在事务内调整用户角色，并保护全站最后一名活跃所有者不被降级。
 	UpdateRole(ctx context.Context, username, role string) error
-	// ListAll 按创建时间顺序返回全部注册账号，用于管理后台用户列表。
+	// SetDisabled 在事务内设置或解除用户禁用状态，并保护全站最后一名活跃所有者不被禁用。
+	SetDisabled(ctx context.Context, username string, disabled bool) (*model.User, error)
+	// SetArchived 在事务内归档或恢复用户账号（设置或清空归档时间），并保护全站最后一名活跃所有者不被归档。
+	SetArchived(ctx context.Context, username string, archived bool) (*model.User, error)
+	// ListAll 按创建时间顺序返回全部注册账号（含已归档账号），用于管理后台用户列表。
 	ListAll(ctx context.Context) ([]model.User, error)
-	// Search 按用户名或显示名关键字模糊检索候选用户。
+	// Search 按用户名或显示名关键字模糊检索候选活跃用户（自动排除已禁用与已归档账号）。
 	Search(ctx context.Context, keyword string) ([]model.User, error)
 }
 

@@ -86,6 +86,7 @@ func main() {
 			AuthorName:      cfg.Git.AuthorName,
 			AuthorEmail:     cfg.Git.AuthorEmail,
 			SiteGitHubToken: cfg.Git.GitHubToken,
+			Admin:           adminStore,
 		},
 	)
 	sessionStore := auth.NewRedisSessionStore(redisClient)

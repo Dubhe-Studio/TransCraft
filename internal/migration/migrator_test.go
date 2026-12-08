@@ -746,4 +746,116 @@ func TestWeblateMigratorSkipsSystemAndBotUsers(t *testing.T) {
 	}
 }
 
+func TestProbeSkipsWeblateGlossaryDefenseInDepth(t *testing.T) {
+	ctx := context.Background()
+	var baseURL string
+
+	weblateServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Weblate-Version", "5.11")
+		switch r.URL.Path {
+		case "/api/projects/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"count": 1,
+				"results": []map[string]any{
+					{
+						"slug":            "demo",
+						"name":            "Org/DemoProject",
+						"web":             baseURL + "/projects/demo/",
+						"source_language": map[string]any{"code": "en_US"},
+					},
+				},
+			})
+		case "/api/components/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"count": 4,
+				"results": []map[string]any{
+					{
+						"slug":             "main",
+						"name":             "Main Mod",
+						"url":              baseURL + "/api/components/demo/main/",
+						"translations_url": baseURL + "/api/components/demo/main/translations/",
+						"is_glossary":      false,
+						"file_format":      "json",
+						"project":          baseURL + "/api/projects/demo/",
+						"repo":             "https://github.com/Org/DemoProject",
+						"branch":           "main",
+						"filemask":         "assets/demo/lang/*.json",
+						"template":         "assets/demo/lang/en_us.json",
+						"source_language":  map[string]any{"code": "en_US"},
+					},
+					{
+						// 场景 A：is_glossary 为 false，但 file_format 为 tbx
+						"slug":            "terms-a",
+						"name":            "Org/DemoProject",
+						"is_glossary":     false,
+						"file_format":     "tbx",
+						"project":         baseURL + "/api/projects/demo/",
+						"repo":            "https://github.com/Org/DemoProject",
+						"filemask":        "glossary/*.xml",
+						"source_language": map[string]any{"code": "en_US"},
+					},
+					{
+						// 场景 B：is_glossary 为 false，但 filemask 指向 .tbx
+						"slug":            "terms-b",
+						"name":            "Glossary FileMask",
+						"is_glossary":     false,
+						"file_format":     "auto",
+						"project":         baseURL + "/api/projects/demo/",
+						"repo":            "https://github.com/Org/DemoProject",
+						"filemask":        "terms/*.tbx",
+						"source_language": map[string]any{"code": "en_US"},
+					},
+					{
+						// 场景 C：slug 为 glossary 且仓库为 Weblate 内部 local: 链接
+						"slug":            "glossary",
+						"name":            "Org/DemoProject",
+						"is_glossary":     false,
+						"file_format":     "po",
+						"project":         baseURL + "/api/projects/demo/",
+						"repo":            "local:demo/main",
+						"filemask":        "locale/*.po",
+						"source_language": map[string]any{"code": "en_US"},
+					},
+				},
+			})
+		case "/api/components/demo/main/translations/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"language":      map[string]any{"code": "en_US"},
+						"language_code": "en_US",
+						"total":         12,
+					},
+				},
+			})
+		case "/api/users/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"count": 0, "results": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer weblateServer.Close()
+	baseURL = weblateServer.URL
+
+	db, _ := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	_ = model.AutoMigrate(db)
+	migrator := NewMigrator(
+		NewHTTPWeblateClient(),
+		store.NewUserStore(db),
+		store.NewProjectStore(db),
+		store.NewPartStore(db),
+		store.NewTranslationStore(db),
+		store.NewMigrationTaskStore(db),
+	)
+	probe, err := migrator.Probe(ctx, weblateServer.URL, "tok")
+	if err != nil {
+		t.Fatalf("Probe 失败: %v", err)
+	}
+	if len(probe.Projects) != 1 || len(probe.Projects[0].Components) != 1 || probe.Projects[0].Components[0].Slug != "main" {
+		t.Fatalf("Probe 应过滤全部术语表组件并仅保留 main: %+v", probe.Projects)
+	}
+}
+
+
 

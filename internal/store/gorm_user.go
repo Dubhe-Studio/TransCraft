@@ -58,7 +58,49 @@ func (s *gormUserStore) Create(ctx context.Context, user *model.User) error {
 	return s.CreateWithInvite(ctx, user, "", false)
 }
 
+func createUserWithInviteTx(tx *gorm.DB, user *model.User, inviteCode string, requireInvite bool) error {
+	var total int64
+	if err := tx.Model(&model.User{}).Count(&total).Error; err != nil {
+		return err
+	}
+	if total == 0 {
+		user.Role = "owner"
+	} else if user.Role == "" {
+		user.Role = "user"
+	}
+
+	// 首个注册用户不受邀请码开关限制，保证全新部署可完成初始化
+	if requireInvite && total > 0 {
+		code := strings.TrimSpace(inviteCode)
+		if code == "" {
+			return ErrInvalidInvite
+		}
+		now := time.Now().UTC()
+		res := tx.Model(&model.InviteCode{}).
+			Where("code = ? AND used_by = ''", code).
+			Updates(map[string]any{
+				"used_by": user.Username,
+				"used_at": &now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrInvalidInvite
+		}
+	}
+
+	if err := tx.Create(user).Error; err != nil {
+		return translateError(err)
+	}
+	return nil
+}
+
 func (s *gormUserStore) CreateWithIdentity(ctx context.Context, user *model.User, identity *model.UserIdentity) error {
+	return s.CreateWithIdentityAndInvite(ctx, user, identity, "", false)
+}
+
+func (s *gormUserStore) CreateWithIdentityAndInvite(ctx context.Context, user *model.User, identity *model.UserIdentity, inviteCode string, requireInvite bool) error {
 	if user.SecondaryLanguages == nil {
 		user.SecondaryLanguages = model.StringSlice{}
 	}
@@ -66,17 +108,8 @@ func (s *gormUserStore) CreateWithIdentity(ctx context.Context, user *model.User
 		user.PrimaryLanguage = "zh_cn"
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var total int64
-		if err := tx.Model(&model.User{}).Count(&total).Error; err != nil {
+		if err := createUserWithInviteTx(tx, user, inviteCode, requireInvite); err != nil {
 			return err
-		}
-		if total == 0 {
-			user.Role = "owner"
-		} else if user.Role == "" {
-			user.Role = "user"
-		}
-		if err := tx.Create(user).Error; err != nil {
-			return translateError(err)
 		}
 		identity.UserID = user.ID
 		if err := tx.Create(identity).Error; err != nil {
@@ -93,44 +126,9 @@ func (s *gormUserStore) CreateWithInvite(ctx context.Context, user *model.User, 
 	if user.PrimaryLanguage == "" {
 		user.PrimaryLanguage = "zh_cn"
 	}
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var total int64
-		if err := tx.Model(&model.User{}).Count(&total).Error; err != nil {
-			return err
-		}
-		if total == 0 {
-			user.Role = "owner"
-		} else if user.Role == "" {
-			user.Role = "user"
-		}
-
-		// 首个注册用户不受邀请码开关限制，保证全新部署可完成初始化
-		if requireInvite && total > 0 {
-			code := strings.TrimSpace(inviteCode)
-			if code == "" {
-				return ErrInvalidInvite
-			}
-			now := time.Now().UTC()
-			res := tx.Model(&model.InviteCode{}).
-				Where("code = ? AND used_by = ''", code).
-				Updates(map[string]any{
-					"used_by": user.Username,
-					"used_at": &now,
-				})
-			if res.Error != nil {
-				return res.Error
-			}
-			if res.RowsAffected == 0 {
-				return ErrInvalidInvite
-			}
-		}
-
-		if err := tx.Create(user).Error; err != nil {
-			return translateError(err)
-		}
-		return nil
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return createUserWithInviteTx(tx, user, inviteCode, requireInvite)
 	})
-	return err
 }
 
 func (s *gormUserStore) FindByID(ctx context.Context, id uint64) (*model.User, error) {
@@ -305,23 +303,35 @@ func (s *gormUserStore) UpdatePasswordHash(ctx context.Context, userID uint64, p
 	return nil
 }
 
+func isActiveOwner(user *model.User) bool {
+	return user.Role == "owner" && !user.Disabled && user.ArchivedAt == nil
+}
+
+func countActiveOwnersLocked(tx *gorm.DB) (int64, error) {
+	// MySQL 与 PostgreSQL 下对活跃 owner 行加行锁，防止并发降级、禁用或归档导致失去最后一名活跃所有者
+	q := tx.Model(&model.User{}).Where("role = ? AND disabled = ? AND archived_at IS NULL", "owner", false)
+	if tx.Dialector.Name() != "sqlite" {
+		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var owners []model.User
+	if err := q.Select("id").Find(&owners).Error; err != nil {
+		return 0, err
+	}
+	return int64(len(owners)), nil
+}
+
 func (s *gormUserStore) UpdateRole(ctx context.Context, username, role string) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var user model.User
 		if err := tx.Where("username = ?", username).First(&user).Error; err != nil {
 			return translateError(err)
 		}
-		if user.Role == "owner" && role != "owner" {
-			// MySQL 与 PostgreSQL 下对 owner 行加行锁，防止并发降级导致失去最后一名所有者
-			q := tx.Model(&model.User{}).Where("role = ?", "owner")
-			if tx.Dialector.Name() != "sqlite" {
-				q = q.Clauses(clause.Locking{Strength: "UPDATE"})
-			}
-			var owners []model.User
-			if err := q.Select("id").Find(&owners).Error; err != nil {
+		if isActiveOwner(&user) && role != "owner" {
+			activeCount, err := countActiveOwnersLocked(tx)
+			if err != nil {
 				return err
 			}
-			if len(owners) <= 1 {
+			if activeCount <= 1 {
 				return ErrLastOwner
 			}
 		}
@@ -330,6 +340,71 @@ func (s *gormUserStore) UpdateRole(ctx context.Context, username, role string) e
 		}
 		return nil
 	})
+}
+
+func (s *gormUserStore) SetDisabled(ctx context.Context, username string, disabled bool) (*model.User, error) {
+	var updated model.User
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var user model.User
+		if err := tx.Where("username = ?", username).First(&user).Error; err != nil {
+			return translateError(err)
+		}
+		if isActiveOwner(&user) && disabled {
+			activeCount, err := countActiveOwnersLocked(tx)
+			if err != nil {
+				return err
+			}
+			if activeCount <= 1 {
+				return ErrLastOwner
+			}
+		}
+		if err := tx.Model(&model.User{}).Where("id = ?", user.ID).Update("disabled", disabled).Error; err != nil {
+			return translateError(err)
+		}
+		if err := tx.First(&updated, user.ID).Error; err != nil {
+			return translateError(err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+func (s *gormUserStore) SetArchived(ctx context.Context, username string, archived bool) (*model.User, error) {
+	var updated model.User
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var user model.User
+		if err := tx.Where("username = ?", username).First(&user).Error; err != nil {
+			return translateError(err)
+		}
+		if isActiveOwner(&user) && archived {
+			activeCount, err := countActiveOwnersLocked(tx)
+			if err != nil {
+				return err
+			}
+			if activeCount <= 1 {
+				return ErrLastOwner
+			}
+		}
+		var archivedAt *time.Time
+		if archived {
+			now := time.Now().UTC()
+			archivedAt = &now
+		}
+		if err := tx.Model(&model.User{}).Where("id = ?", user.ID).Update("archived_at", archivedAt).Error; err != nil {
+			return translateError(err)
+		}
+		if err := tx.First(&updated, user.ID).Error; err != nil {
+			return translateError(err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &updated, nil
 }
 
 func escapeLikePattern(raw string) string {
@@ -347,11 +422,11 @@ func (s *gormUserStore) ListAll(ctx context.Context) ([]model.User, error) {
 
 func (s *gormUserStore) Search(ctx context.Context, keyword string) ([]model.User, error) {
 	users := make([]model.User, 0)
-	q := s.db.WithContext(ctx)
+	q := s.db.WithContext(ctx).Where("archived_at IS NULL AND disabled = ?", false)
 	trimmed := strings.TrimSpace(keyword)
 	if trimmed != "" {
 		like := fmt.Sprintf("%%%s%%", escapeLikePattern(strings.ToLower(trimmed)))
-		q = q.Where("LOWER(username) LIKE ? ESCAPE '!' OR LOWER(display_name) LIKE ? ESCAPE '!'", like, like)
+		q = q.Where("(LOWER(username) LIKE ? ESCAPE '!' OR LOWER(display_name) LIKE ? ESCAPE '!')", like, like)
 	}
 	if err := q.Order("id ASC").Find(&users).Error; err != nil {
 		return nil, err

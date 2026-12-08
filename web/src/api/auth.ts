@@ -28,3 +28,18 @@ export function registerConfig(): Promise<RegisterConfig> {
 export function me(): Promise<UserProfile> {
   return get<UserProfile>('/users/me')
 }
+
+export interface ResetPasswordParams {
+  email: string
+  emailCode: string
+  newPassword: string
+}
+
+export function sendPasswordResetCode(email: string): Promise<void> {
+  return post<void>('/auth/password-reset/code', { email })
+}
+
+export function resetPassword(params: ResetPasswordParams): Promise<void> {
+  return post<void>('/auth/password-reset', params)
+}
+

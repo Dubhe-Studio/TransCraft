@@ -106,33 +106,81 @@ function toUserProfile(account: AdminUser): UserProfile {
   }
 }
 
-function provisionGitHubLogin(mockUsers: AdminUser[], demoToken: string): LoginResult {
+interface PendingGitHubSignup {
+  externalId: string
+  login: string
+  avatarUrl: string
+  createdAt: number
+}
+
+const pendingGitHubSignups = new Map<string, PendingGitHubSignup>()
+
+interface GitHubProvisionOutcome {
+  login?: LoginResult
+  inviteRequired?: boolean
+  inviteToken?: string
+  githubLogin?: string
+  error?: string
+  status?: number
+}
+
+function createOctocatAdminUser(mockUsers: AdminUser[]): AdminUser {
+  const nextId = Math.max(0, ...mockUsers.map((u) => u.id)) + 1
+  const account: AdminUser = {
+    id: nextId,
+    username: 'octocat',
+    displayName: 'GitHub Octocat',
+    avatarUrl: MOCK_GITHUB_AVATAR_URL,
+    email: '4242+octocat@users.noreply.github.com',
+    emailBound: false,
+    hasPassword: false,
+    github: { externalId: '4242', login: 'octocat', avatarUrl: MOCK_GITHUB_AVATAR_URL },
+    role: 'user',
+    primaryLanguage: 'zh_cn',
+    secondaryLanguages: ['en_us'],
+    disabled: false,
+    archived: false,
+    archivedAt: '',
+    createdAt: new Date().toISOString().slice(0, 10),
+  }
+  mockUsers.push(account)
+  return account
+}
+
+function provisionGitHubLogin(
+  mockUsers: AdminUser[],
+  demoToken: string,
+  inviteRequired: boolean,
+): GitHubProvisionOutcome {
   const existing = mockUsers.find((u) => u.github?.externalId === '4242' || u.username === 'octocat')
-  let account: AdminUser
   if (existing) {
+    if (existing.archived) {
+      return { status: 401, error: '该账号已被归档，请联系管理员处理' }
+    }
+    if (existing.disabled) {
+      return { status: 401, error: '该账号已被禁用，请联系管理员处理' }
+    }
     if (!existing.github) {
       existing.github = { externalId: '4242', login: 'octocat', avatarUrl: MOCK_GITHUB_AVATAR_URL }
     }
-    account = existing
-  } else {
-    const nextId = Math.max(0, ...mockUsers.map((u) => u.id)) + 1
-    account = {
-      id: nextId,
-      username: 'octocat',
-      displayName: 'GitHub Octocat',
-      avatarUrl: MOCK_GITHUB_AVATAR_URL,
-      email: '4242+octocat@users.noreply.github.com',
-      emailBound: false,
-      hasPassword: false,
-      github: { externalId: '4242', login: 'octocat', avatarUrl: MOCK_GITHUB_AVATAR_URL },
-      role: 'user',
-      primaryLanguage: 'zh_cn',
-      secondaryLanguages: ['en_us'],
-      createdAt: new Date().toISOString().slice(0, 10),
-    }
-    mockUsers.push(account)
+    return { login: { token: demoToken, user: toUserProfile(existing) } }
   }
-  return { token: demoToken, user: toUserProfile(account) }
+  if (inviteRequired && mockUsers.length > 0) {
+    const inviteToken = `mock-gh-invite-${crypto.randomBytes(12).toString('hex')}`
+    pendingGitHubSignups.set(inviteToken, {
+      externalId: '4242',
+      login: 'octocat',
+      avatarUrl: MOCK_GITHUB_AVATAR_URL,
+      createdAt: Date.now(),
+    })
+    return {
+      inviteRequired: true,
+      inviteToken,
+      githubLogin: 'octocat',
+    }
+  }
+  const account = createOctocatAdminUser(mockUsers)
+  return { login: { token: demoToken, user: toUserProfile(account) } }
 }
 
 function issueDeviceSession(): GitHubDeviceStart {
@@ -182,24 +230,40 @@ export function pollMockDeviceFlow(
   deviceCode: string,
   mockUsers: AdminUser[],
   demoToken: string,
+  inviteRequired: boolean,
   onLogin: (user: UserProfile) => void,
-): GitHubDevicePollResult {
+): { data?: GitHubDevicePollResult; status?: number; error?: string } {
   const session = deviceSessions.get(deviceCode)
   if (!session) {
-    return { status: 'expired' }
+    return { data: { status: 'expired' } }
   }
   if (Date.now() - session.createdAt > 900_000) {
     deviceSessions.delete(deviceCode)
-    return { status: 'expired' }
+    return { data: { status: 'expired' } }
   }
   session.polls += 1
   if (session.polls < 2) {
-    return { status: 'pending', interval: 1 }
+    return { data: { status: 'pending', interval: 1 } }
   }
   deviceSessions.delete(deviceCode)
-  const login = provisionGitHubLogin(mockUsers, demoToken)
-  onLogin(login.user)
-  return { status: 'authorized', login }
+  const outcome = provisionGitHubLogin(mockUsers, demoToken, inviteRequired)
+  if (outcome.error) {
+    return { status: outcome.status ?? 401, error: outcome.error }
+  }
+  if (outcome.inviteRequired && outcome.inviteToken) {
+    return {
+      data: {
+        status: 'invite_required',
+        inviteToken: outcome.inviteToken,
+        githubLogin: outcome.githubLogin,
+      },
+    }
+  }
+  if (!outcome.login) {
+    return { status: 500, error: 'GitHub 登录失败' }
+  }
+  onLogin(outcome.login.user)
+  return { data: { status: 'authorized', login: outcome.login } }
 }
 
 export function pollMockBindDeviceFlow(
@@ -279,6 +343,7 @@ export function completeMockOAuthCallback(
   mockUsers: AdminUser[],
   demoToken: string,
   sessionUser: UserProfile | null,
+  inviteRequired: boolean,
   onLogin: (user: UserProfile) => void,
   onBind: (user: UserProfile) => void,
 ): { data?: GitHubOAuthCallbackResult; status?: number; error?: string } {
@@ -320,13 +385,68 @@ export function completeMockOAuthCallback(
     }
   }
 
-  const login = provisionGitHubLogin(mockUsers, demoToken)
-  onLogin(login.user)
+  const outcome = provisionGitHubLogin(mockUsers, demoToken, inviteRequired)
+  if (outcome.error) {
+    return { status: outcome.status ?? 401, error: outcome.error }
+  }
+  if (outcome.inviteRequired && outcome.inviteToken) {
+    return {
+      data: {
+        action: 'invite_required',
+        redirectPath: record.redirectPath,
+        inviteToken: outcome.inviteToken,
+        githubLogin: outcome.githubLogin,
+      },
+    }
+  }
+  if (!outcome.login) {
+    return { status: 500, error: 'GitHub 登录失败' }
+  }
+  onLogin(outcome.login.user)
   return {
     data: {
       action: 'login',
-      login,
+      login: outcome.login,
       redirectPath: record.redirectPath,
     },
   }
 }
+
+export function completeMockGitHubSignup(
+  inviteToken: string,
+  inviteCode: string,
+  mockUsers: AdminUser[],
+  demoToken: string,
+  inviteList: { code: string; usedBy: string }[],
+  onLogin: (user: UserProfile) => void,
+): { data?: LoginResult; status?: number; error?: string } {
+  const pending = pendingGitHubSignups.get(inviteToken)
+  if (!pending || Date.now() - pending.createdAt > 600_000) {
+    pendingGitHubSignups.delete(inviteToken)
+    return { status: 400, error: 'GitHub 注册会话已过期，请重新使用 GitHub 授权' }
+  }
+  const trimmedCode = inviteCode.trim()
+  const invite = inviteList.find((item) => item.code === trimmedCode)
+  if (!invite || invite.usedBy) {
+    return { status: 400, error: '邀请码无效或已被使用' }
+  }
+  pendingGitHubSignups.delete(inviteToken)
+  const existing = mockUsers.find((u) => u.github?.externalId === pending.externalId || u.username === pending.login)
+  let account: AdminUser
+  if (existing) {
+    if (existing.archived) {
+      return { status: 401, error: '该账号已被归档，请联系管理员处理' }
+    }
+    if (existing.disabled) {
+      return { status: 401, error: '该账号已被禁用，请联系管理员处理' }
+    }
+    account = existing
+  } else {
+    account = createOctocatAdminUser(mockUsers)
+  }
+  invite.usedBy = account.username
+  const result: LoginResult = { token: demoToken, user: toUserProfile(account) }
+  onLogin(result.user)
+  return { data: result }
+}
+

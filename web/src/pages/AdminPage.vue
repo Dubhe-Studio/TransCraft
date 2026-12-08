@@ -13,39 +13,86 @@ import {
   siteGroups,
   updateRegisterConfig,
   updateSiteGroup,
+  updateUserArchived,
+  updateUserDisabled,
   updateUserRole,
 } from '../api/admin'
-import { siteLinks, updateSiteLinks } from '../api/site'
+import { siteAnnouncements, siteLinks, updateSiteAnnouncements, updateSiteLinks } from '../api/site'
 import { formatDate } from '../format'
 import { useLocaleStore } from '@/i18n'
+import { useAuthStore } from '../stores/auth'
 import { useSiteStore } from '../stores/site'
 import WeblateMigrationPanel from '../components/WeblateMigrationPanel.vue'
 import GitHubAuthPanel from '../components/GitHubAuthPanel.vue'
 import SmtpConfigPanel from '../components/SmtpConfigPanel.vue'
-import type { AdminUser, InviteCode, SiteGroup, SiteGroupInput, SiteLinks, UserRole } from '../api/types'
+import GitConfigPanel from '../components/GitConfigPanel.vue'
+import type {
+  AdminUser,
+  AdminUserStatusFilter,
+  InviteCode,
+  SiteAnnouncements,
+  SiteGroup,
+  SiteGroupInput,
+  SiteLinks,
+  UserRole,
+} from '../api/types'
 
 const { t } = useI18n()
 
 const localeStore = useLocaleStore()
+const auth = useAuthStore()
 const site = useSiteStore()
 
 const userList = ref<AdminUser[]>([])
 const userKeyword = ref('')
+const userStatusFilter = ref<AdminUserStatusFilter>('unarchived')
+const userActionBusy = ref<Record<string, boolean>>({})
 const inviteList = ref<InviteCode[]>([])
 const inviteRequired = ref(false)
 const inviteConfigSaving = ref(false)
 const groupList = ref<SiteGroup[]>([])
 const linksForm = reactive<SiteLinks>({ contact: '', docs: '', contribute: '', support: '' })
+const announcementsForm = reactive<SiteAnnouncements>({ login: '' })
 
 const loading = ref(true)
 const loadError = ref('')
 const inviteCreating = ref(false)
 const linksSaving = ref(false)
+const announcementsSaving = ref(false)
+
+const userStatusCounts = computed(() => {
+  let unarchived = 0
+  let disabled = 0
+  let archived = 0
+  for (const u of userList.value) {
+    if (u.archived) {
+      archived += 1
+    } else {
+      unarchived += 1
+      if (u.disabled) {
+        disabled += 1
+      }
+    }
+  }
+  return { unarchived, disabled, archived, all: userList.value.length }
+})
 
 const filteredUsers = computed(() => {
+  const byStatus = userList.value.filter((u) => {
+    switch (userStatusFilter.value) {
+      case 'unarchived':
+        return !u.archived
+      case 'disabled':
+        return !u.archived && u.disabled
+      case 'archived':
+        return u.archived
+      default:
+        return true
+    }
+  })
   const q = userKeyword.value.trim().toLowerCase()
-  if (!q) return userList.value
-  return userList.value.filter(
+  if (!q) return byStatus
+  return byStatus.filter(
     (u) =>
       u.username.toLowerCase().includes(q)
       || u.displayName.toLowerCase().includes(q)
@@ -56,6 +103,7 @@ const filteredUsers = computed(() => {
 const groupMemberOptions = computed(() => {
   const map = new Map<string, string>()
   for (const u of userList.value) {
+    if (u.archived || u.disabled) continue
     map.set(u.username, `${u.displayName} (@${u.username})`)
   }
   for (const username of groupForm.members) {
@@ -70,16 +118,31 @@ function roleLabel(role: UserRole): string {
   return t(`admin.role.${role}`)
 }
 
+function canOperateUser(user: AdminUser): boolean {
+  if (user.username === auth.user?.username) {
+    return false
+  }
+  if (user.role === 'owner' && auth.user?.role !== 'owner') {
+    return false
+  }
+  return true
+}
+
+function replaceUser(updated: AdminUser) {
+  userList.value = userList.value.map((item) => (item.username === updated.username ? updated : item))
+}
+
 async function load() {
   loading.value = true
   loadError.value = ''
   try {
-    const [users, codes, regConfig, groups, links] = await Promise.all([
-      adminUsers(),
+    const [users, codes, regConfig, groups, links, announcements] = await Promise.all([
+      adminUsers('all'),
       invites(),
       adminRegisterConfig(),
       siteGroups(),
       siteLinks(),
+      siteAnnouncements(),
     ])
     userList.value = users
     inviteList.value = codes
@@ -89,6 +152,7 @@ async function load() {
     linksForm.docs = links.docs
     linksForm.contribute = links.contribute
     linksForm.support = links.support
+    announcementsForm.login = announcements.login
   } catch (error) {
     console.error('加载管理数据失败:', error)
     loadError.value = error instanceof Error ? error.message : t('admin.load_failed')
@@ -140,6 +204,52 @@ async function changeRole(user: AdminUser, role: UserRole) {
   }
 }
 
+async function toggleUserDisabled(user: AdminUser) {
+  if (!canOperateUser(user) || userActionBusy.value[user.username]) {
+    return
+  }
+  const nextDisabled = !user.disabled
+  userActionBusy.value = { ...userActionBusy.value, [user.username]: true }
+  try {
+    const updated = await updateUserDisabled(user.username, nextDisabled)
+    replaceUser(updated)
+    Message.success(
+      nextDisabled
+        ? t('admin.user_disabled_success', { name: updated.displayName })
+        : t('admin.user_enabled_success', { name: updated.displayName }),
+    )
+  } catch (error) {
+    console.error('切换用户禁用状态失败:', error)
+    Message.error(error instanceof Error ? error.message : t('admin.user_status_failed'))
+  } finally {
+    const { [user.username]: _, ...rest } = userActionBusy.value
+    userActionBusy.value = rest
+  }
+}
+
+async function toggleUserArchived(user: AdminUser) {
+  if (!canOperateUser(user) || userActionBusy.value[user.username]) {
+    return
+  }
+  const nextArchived = !user.archived
+  userActionBusy.value = { ...userActionBusy.value, [user.username]: true }
+  try {
+    const updated = await updateUserArchived(user.username, nextArchived)
+    replaceUser(updated)
+    Message.success(
+      nextArchived
+        ? t('admin.user_archived_success', { name: updated.displayName })
+        : t('admin.user_unarchived_success', { name: updated.displayName }),
+    )
+  } catch (error) {
+    console.error('切换用户归档状态失败:', error)
+    Message.error(error instanceof Error ? error.message : t('admin.user_status_failed'))
+  } finally {
+    const { [user.username]: _, ...rest } = userActionBusy.value
+    userActionBusy.value = rest
+  }
+}
+
 async function generateInvite() {
   inviteCreating.value = true
   try {
@@ -176,6 +286,23 @@ async function saveLinks() {
     Message.error(error instanceof Error ? error.message : t('admin.save_failed'))
   } finally {
     linksSaving.value = false
+  }
+}
+
+async function saveAnnouncements() {
+  if (announcementsSaving.value) {
+    return
+  }
+  announcementsSaving.value = true
+  try {
+    const saved = await updateSiteAnnouncements({ login: announcementsForm.login.trim() })
+    announcementsForm.login = saved.login
+    Message.success(t('admin.announcements_saved'))
+  } catch (error) {
+    console.error('保存站点公告失败:', error)
+    Message.error(error instanceof Error ? error.message : t('admin.save_failed'))
+  } finally {
+    announcementsSaving.value = false
   }
 }
 
@@ -236,7 +363,7 @@ async function confirmDeleteGroup(group: SiteGroup) {
 
 async function refreshUsersAfterMigration() {
   try {
-    userList.value = await adminUsers()
+    userList.value = await adminUsers('all')
   } catch (error) {
     console.error('迁移完成后刷新用户列表失败:', error)
   }
@@ -256,7 +383,21 @@ async function refreshUsersAfterMigration() {
 
       <a-tabs v-else default-active-key="users">
         <a-tab-pane key="users" :title="$t('admin.tab_users')">
-          <div class="admin__tab-actions">
+          <div class="admin__users-bar">
+            <a-radio-group v-model="userStatusFilter" type="button" size="small">
+              <a-radio value="unarchived">
+                {{ $t('admin.user_filter_unarchived', { count: userStatusCounts.unarchived }) }}
+              </a-radio>
+              <a-radio value="disabled">
+                {{ $t('admin.user_filter_disabled', { count: userStatusCounts.disabled }) }}
+              </a-radio>
+              <a-radio value="archived">
+                {{ $t('admin.user_filter_archived', { count: userStatusCounts.archived }) }}
+              </a-radio>
+              <a-radio value="all">
+                {{ $t('admin.user_filter_all', { count: userStatusCounts.all }) }}
+              </a-radio>
+            </a-radio-group>
             <a-input-search
               v-model="userKeyword"
               :placeholder="$t('admin.user_search_placeholder')"
@@ -269,10 +410,24 @@ async function refreshUsersAfterMigration() {
               <a-table-column :title="$t('admin.col_username')" data-index="username" />
               <a-table-column :title="$t('admin.col_display_name')" data-index="displayName" />
               <a-table-column :title="$t('admin.col_email')" data-index="email" />
-              <a-table-column :title="$t('admin.col_role')" :width="160">
+              <a-table-column :title="$t('admin.col_user_status')" :width="110">
+                <template #cell="{ record }">
+                  <a-tag v-if="(record as AdminUser).archived" color="gray">
+                    {{ $t('admin.user_status_archived') }}
+                  </a-tag>
+                  <a-tag v-else-if="(record as AdminUser).disabled" color="orange">
+                    {{ $t('admin.user_status_disabled') }}
+                  </a-tag>
+                  <a-tag v-else color="green">
+                    {{ $t('admin.user_status_active') }}
+                  </a-tag>
+                </template>
+              </a-table-column>
+              <a-table-column :title="$t('admin.col_role')" :width="150">
                 <template #cell="{ record }">
                   <a-select
                     :model-value="(record as AdminUser).role"
+                    :disabled="(record as AdminUser).archived || ((record as AdminUser).role === 'owner' && auth.user?.role !== 'owner')"
                     size="small"
                     @change="(role) => changeRole(record as AdminUser, role as UserRole)"
                   >
@@ -285,6 +440,68 @@ async function refreshUsersAfterMigration() {
               <a-table-column :title="$t('admin.col_registered_at')" :width="120">
                 <template #cell="{ record }">
                   {{ formatDate((record as AdminUser).createdAt, localeStore.current.bcp47) }}
+                </template>
+              </a-table-column>
+              <a-table-column :title="$t('admin.col_action')" :width="180">
+                <template #cell="{ record }">
+                  <a-space size="small">
+                    <template v-if="!(record as AdminUser).archived">
+                      <a-popconfirm
+                        v-if="canOperateUser(record as AdminUser)"
+                        :content="(record as AdminUser).disabled ? $t('admin.enable_user_confirm') : $t('admin.disable_user_confirm')"
+                        @ok="toggleUserDisabled(record as AdminUser)"
+                      >
+                        <a-button
+                          type="text"
+                          size="small"
+                          :status="(record as AdminUser).disabled ? 'normal' : 'warning'"
+                          :loading="Boolean(userActionBusy[(record as AdminUser).username])"
+                        >
+                          {{ (record as AdminUser).disabled ? $t('admin.enable_user') : $t('admin.disable_user') }}
+                        </a-button>
+                      </a-popconfirm>
+                      <a-button v-else type="text" size="small" disabled>
+                        {{ (record as AdminUser).disabled ? $t('admin.enable_user') : $t('admin.disable_user') }}
+                      </a-button>
+
+                      <a-popconfirm
+                        v-if="canOperateUser(record as AdminUser)"
+                        :content="$t('admin.archive_user_confirm')"
+                        @ok="toggleUserArchived(record as AdminUser)"
+                      >
+                        <a-button
+                          type="text"
+                          status="danger"
+                          size="small"
+                          :loading="Boolean(userActionBusy[(record as AdminUser).username])"
+                        >
+                          {{ $t('admin.delete_archive') }}
+                        </a-button>
+                      </a-popconfirm>
+                      <a-button v-else type="text" status="danger" size="small" disabled>
+                        {{ $t('admin.delete_archive') }}
+                      </a-button>
+                    </template>
+
+                    <template v-else>
+                      <a-popconfirm
+                        v-if="canOperateUser(record as AdminUser)"
+                        :content="$t('admin.unarchive_user_confirm')"
+                        @ok="toggleUserArchived(record as AdminUser)"
+                      >
+                        <a-button
+                          type="text"
+                          size="small"
+                          :loading="Boolean(userActionBusy[(record as AdminUser).username])"
+                        >
+                          {{ $t('admin.unarchive') }}
+                        </a-button>
+                      </a-popconfirm>
+                      <a-button v-else type="text" size="small" disabled>
+                        {{ $t('admin.unarchive') }}
+                      </a-button>
+                    </template>
+                  </a-space>
                 </template>
               </a-table-column>
             </template>
@@ -399,12 +616,39 @@ async function refreshUsersAfterMigration() {
           </a-form>
         </a-tab-pane>
 
+        <a-tab-pane key="announcements" :title="$t('admin.tab_announcements')">
+          <a-form :model="announcementsForm" layout="vertical" class="admin__announcements" @submit-success="saveAnnouncements">
+            <a-alert type="info" :show-icon="false" class="admin__hint-alert">
+              {{ $t('admin.announcements_intro') }}
+            </a-alert>
+            <a-form-item :label="$t('admin.login_announcement_label')" :extra="$t('admin.login_announcement_hint')">
+              <a-textarea
+                v-model="announcementsForm.login"
+                :auto-size="{ minRows: 4, maxRows: 10 }"
+                :max-length="2000"
+                show-word-limit
+                :placeholder="$t('admin.login_announcement_placeholder')"
+                allow-clear
+              />
+            </a-form-item>
+            <a-form-item>
+              <a-button type="primary" html-type="submit" :loading="announcementsSaving">
+                {{ $t('admin.save_announcements') }}
+              </a-button>
+            </a-form-item>
+          </a-form>
+        </a-tab-pane>
+
         <a-tab-pane key="github-auth" :title="$t('admin.tab_github_auth')">
           <GitHubAuthPanel />
         </a-tab-pane>
 
         <a-tab-pane key="smtp" :title="$t('admin.tab_smtp')">
           <SmtpConfigPanel />
+        </a-tab-pane>
+
+        <a-tab-pane key="git" :title="$t('admin.tab_git')">
+          <GitConfigPanel />
         </a-tab-pane>
 
         <a-tab-pane key="migration" :title="$t('admin.tab_migration')">
@@ -443,6 +687,15 @@ async function refreshUsersAfterMigration() {
     width: 100%;
   }
 
+  &__users-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+
   &__tab-actions {
     display: flex;
     justify-content: flex-end;
@@ -464,6 +717,14 @@ async function refreshUsersAfterMigration() {
 
   &__links {
     max-width: 640px;
+  }
+
+  &__announcements {
+    max-width: 680px;
+  }
+
+  &__hint-alert {
+    margin-bottom: 16px;
   }
 }
 </style>

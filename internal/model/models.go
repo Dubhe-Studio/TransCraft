@@ -68,6 +68,8 @@ type User struct {
 	DisplayName        string      `gorm:"size:128;not null"`
 	AvatarURL          string      `gorm:"size:512;not null;default:''"`
 	Role               string      `gorm:"size:16;not null;default:'user'"`
+	Disabled           bool        `gorm:"not null;default:false"`
+	ArchivedAt         *time.Time  `gorm:"index"`
 	PrimaryLanguage    string      `gorm:"size:32;not null;default:'zh_cn'"`
 	SecondaryLanguages StringSlice `gorm:"type:text;not null"`
 	CreatedAt          time.Time
@@ -192,6 +194,8 @@ type Part struct {
 	Namespace            string `gorm:"size:128;not null"`
 	RepoURL              string `gorm:"size:512;not null;default:''"`
 	Branch               string `gorm:"size:128;not null;default:'main'"`
+	PushMode             string `gorm:"size:16;not null;default:''"`
+	PRForkMode           string `gorm:"size:16;not null;default:''"`
 	ForkOwner            string `gorm:"size:128;not null;default:''"`
 	ForkBranch           string `gorm:"size:128;not null;default:''"`
 	FileMask             string `gorm:"size:512;not null;default:''"`

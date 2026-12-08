@@ -1,6 +1,9 @@
 import { del, get, post, put } from './client'
 import type {
   AdminUser,
+  AdminUserStatusFilter,
+  GitAdminConfig,
+  GitConfigUpdateInput,
   InviteCode,
   RegisterConfig,
   SiteGroup,
@@ -11,12 +14,21 @@ import type {
   UserRole,
 } from './types'
 
-export function adminUsers(): Promise<AdminUser[]> {
-  return get<AdminUser[]>('/admin/users')
+export function adminUsers(status?: AdminUserStatusFilter): Promise<AdminUser[]> {
+  const query = status ? `?status=${encodeURIComponent(status)}` : ''
+  return get<AdminUser[]>(`/admin/users${query}`)
 }
 
 export function updateUserRole(username: string, role: UserRole): Promise<void> {
   return put<void>(`/admin/users/${encodeURIComponent(username)}/role`, { role })
+}
+
+export function updateUserDisabled(username: string, disabled: boolean): Promise<AdminUser> {
+  return put<AdminUser>(`/admin/users/${encodeURIComponent(username)}/disabled`, { disabled })
+}
+
+export function updateUserArchived(username: string, archived: boolean): Promise<AdminUser> {
+  return put<AdminUser>(`/admin/users/${encodeURIComponent(username)}/archived`, { archived })
 }
 
 export function adminRegisterConfig(): Promise<RegisterConfig> {
@@ -66,3 +78,12 @@ export function updateAdminSmtpConfig(input: SmtpConfigUpdateInput): Promise<Smt
 export function testAdminSmtpConfig(input: SmtpTestInput): Promise<void> {
   return post<void>('/admin/smtp/test', input)
 }
+
+export function adminGitConfig(): Promise<GitAdminConfig> {
+  return get<GitAdminConfig>('/admin/git-config')
+}
+
+export function updateAdminGitConfig(input: GitConfigUpdateInput): Promise<GitAdminConfig> {
+  return put<GitAdminConfig>('/admin/git-config', input)
+}
+

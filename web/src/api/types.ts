@@ -87,6 +87,11 @@ export interface ProjectInput {
   referenceLanguage: string
 }
 
+/** 全局与部件级 Git 推送策略 */
+export type GitPushMode = 'direct' | 'pr'
+export type PartPushMode = '' | GitPushMode
+export type PartPrForkMode = '' | 'fork' | 'same_repo'
+
 // 部件对应仓库中 assets/<namespace> 的一个命名空间，VCS 配置在部件级管理
 export interface Part {
   id: number
@@ -97,7 +102,11 @@ export interface Part {
   namespace: string
   repoUrl: string
   branch: string
-  // fork 为空串表示直接向原仓库推送
+  // 空串表示继承全局默认推送策略
+  pushMode: PartPushMode
+  // 空串表示继承全局 PR Fork 策略
+  prForkMode: PartPrForkMode
+  // fork 为空串表示直接向原仓库推送（或按全局 Fork 策略自动派生）
   forkOwner: string
   forkBranch: string
   // 空串表示从项目同步，非空为部件级自定义值
@@ -112,6 +121,8 @@ export interface PartInput {
   namespace: string
   repoUrl: string
   branch: string
+  pushMode: PartPushMode
+  prForkMode: PartPrForkMode
   forkOwner: string
   forkBranch: string
   fileMask: string
@@ -236,7 +247,12 @@ export interface UserOption {
   avatarUrl: string
 }
 
+export type AdminUserStatusFilter = 'unarchived' | 'disabled' | 'archived' | 'all'
+
 export interface AdminUser extends UserProfile {
+  disabled: boolean
+  archived: boolean
+  archivedAt: string
   createdAt: string
 }
 
@@ -253,6 +269,11 @@ export interface SiteLinks {
   docs: string
   contribute: string
   support: string
+}
+
+// 站点公开公告配置，目前包含登录页底部公告
+export interface SiteAnnouncements {
+  login: string
 }
 
 export interface LanguageInfo {
@@ -384,14 +405,22 @@ export interface GitHubDeviceStart {
 }
 
 /** 设备授权轮询单次响应的状态枚举 */
-export type GitHubDevicePollStatus = 'pending' | 'slow_down' | 'authorized' | 'expired' | 'denied'
+export type GitHubDevicePollStatus =
+  | 'pending'
+  | 'slow_down'
+  | 'authorized'
+  | 'invite_required'
+  | 'expired'
+  | 'denied'
 
-/** 设备授权轮询接口返回，授权完成后附带站点登录会话结果 */
+/** 设备授权轮询接口返回，授权完成后附带站点登录会话或待校验邀请码令牌 */
 export interface GitHubDevicePollResult {
   status: GitHubDevicePollStatus
   // 限流或续期场景下服务端建议的最新轮询间隔，单位为秒
   interval?: number
   login?: LoginResult
+  inviteToken?: string
+  githubLogin?: string
 }
 
 /** 设备授权绑定轮询接口返回，授权完成后附带最新当前用户资料 */
@@ -407,23 +436,36 @@ export interface GitHubOAuthAuthorizeResult {
   state: string
 }
 
-/** 完成网页开放授权回调兑换后返回的动作类型、会话信息与站内回跳路径 */
+/** 完成网页开放授权回调兑换后返回的动作类型、会话信息或邀请码校验凭证 */
 export interface GitHubOAuthCallbackResult {
-  action: 'login' | 'bind'
-  login: LoginResult
+  action: 'login' | 'bind' | 'invite_required'
+  login?: LoginResult
   redirectPath: string
+  inviteToken?: string
+  githubLogin?: string
 }
 
 /** 版本控制推送令牌的有效来源优先级 */
 export type VcsTokenSource = 'part' | 'project' | 'site' | 'none'
+
+/** 部件推送行为实际生效策略的来源 */
+export type GitBehaviorSource = 'part' | 'site'
 
 /** 部件级 Git 仓库同步状态与拉取请求汇总 */
 export interface PartVcsStatus {
   partId: number
   repoUrl: string
   branch: string
+  pushMode: PartPushMode
+  prForkMode: PartPrForkMode
   forkOwner: string
   forkBranch: string
+  effectivePushMode: GitPushMode
+  pushModeSource: GitBehaviorSource
+  effectivePrUseFork: boolean
+  prForkModeSource: GitBehaviorSource
+  effectiveForkOwner: string
+  effectivePrBranch: string
   lastSyncedCommit: string
   lastSyncedAt: string
   lastSyncStatus: string
@@ -485,3 +527,34 @@ export interface SmtpTestInput {
   from?: string
   useTls?: boolean
 }
+
+/** 当前生效全局 Git 配置来源 */
+export type GitConfigSource = 'database' | 'file'
+/** 全局 Git 访问令牌来源 */
+export type GitTokenSource = 'database' | 'file' | 'none'
+
+/** 管理后台读取的脱敏全局 Git 默认行为与令牌配置 */
+export interface GitAdminConfig {
+  authorName: string
+  authorEmail: string
+  hasToken: boolean
+  tokenSource: GitTokenSource
+  pushMode: GitPushMode
+  prUseFork: boolean
+  forkOwner: string
+  prBranchPrefix: string
+  source: GitConfigSource
+}
+
+/** 管理员保存全局 Git 配置时的请求体 */
+export interface GitConfigUpdateInput {
+  authorName: string
+  authorEmail: string
+  githubToken?: string
+  clearToken?: boolean
+  pushMode: GitPushMode
+  prUseFork: boolean
+  forkOwner: string
+  prBranchPrefix: string
+}
+

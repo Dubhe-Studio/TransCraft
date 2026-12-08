@@ -240,6 +240,23 @@ func normalizeSlug(raw, fallbackPrefix string) string {
 	return fallbackPrefix
 }
 
+func isWeblateGlossaryComponent(c WeblateComponent) bool {
+	if c.IsGlossary {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(c.FileFormat), "tbx") {
+		return true
+	}
+	lowerMask := strings.ToLower(strings.TrimSpace(c.FileMask))
+	if strings.HasSuffix(lowerMask, ".tbx") {
+		return true
+	}
+	lowerSlug := strings.ToLower(strings.Trim(strings.TrimSpace(c.Slug), "/"))
+	isGlossarySlug := lowerSlug == "glossary" || strings.HasSuffix(lowerSlug, "/glossary")
+	lowerRepo := strings.ToLower(strings.TrimSpace(c.Repo))
+	return isGlossarySlug && strings.HasPrefix(lowerRepo, "local:")
+}
+
 // Probe 连接目标 Weblate 实例拉取项目及部件预览，并标注哪些项目已在本地存在。
 func (m *Migrator) Probe(ctx context.Context, baseURL, apiToken string) (*ProbeResult, error) {
 	if strings.TrimSpace(apiToken) == "" {
@@ -276,8 +293,8 @@ func (m *Migrator) Probe(ctx context.Context, baseURL, apiToken string) (*ProbeR
 			refLang = code
 		}
 		for _, c := range rawComps {
-			// Weblate 术语表属于 TBX 词库而非模组翻译部件，其单元缺少键名会导致空导入
-			if c.IsGlossary {
+			// Weblate 术语表属于 TBX 词库而非模组翻译部件，其单元缺少键名会导致空导入并产生与项目同名的多余部件
+			if isWeblateGlossaryComponent(c) {
 				continue
 			}
 			if refLang == "en_us" {

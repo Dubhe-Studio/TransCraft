@@ -256,8 +256,31 @@ func TestPhase1AuthUsersAdminAndGitHubFlows(t *testing.T) {
 	status, devPollBody := doJSONRequest(t, srv, "POST", "/api/auth/github/device/poll", "", map[string]string{
 		"deviceCode": "dev-http-1",
 	})
-	if status != consts.StatusOK || !bytes.Contains(devPollBody, []byte(`"authorized"`)) {
-		t.Fatalf("轮询 GitHub Device Flow 失败: status=%d body=%s", status, devPollBody)
+	if status != consts.StatusOK || !bytes.Contains(devPollBody, []byte(`"invite_required"`)) {
+		t.Fatalf("开启邀请码时首次 GitHub Device Flow 应要求邀请码: status=%d body=%s", status, devPollBody)
+	}
+	var devPollRes struct {
+		InviteToken string `json:"inviteToken"`
+	}
+	if err := json.Unmarshal(devPollBody, &devPollRes); err != nil || devPollRes.InviteToken == "" {
+		t.Fatalf("解析 inviteToken 失败: %v body=%s", err, devPollBody)
+	}
+	status, ghInviteBody := doJSONRequest(t, srv, "POST", "/api/admin/invites", ownerLogin.Token, nil)
+	if status != consts.StatusOK {
+		t.Fatalf("创建 GitHub 测试邀请码失败: status=%d body=%s", status, ghInviteBody)
+	}
+	var ghInvite struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(ghInviteBody, &ghInvite); err != nil {
+		t.Fatalf("解析 GitHub 邀请码失败: %v", err)
+	}
+	status, ghCompleteBody := doJSONRequest(t, srv, "POST", "/api/auth/github/complete-signup", "", map[string]string{
+		"inviteToken": devPollRes.InviteToken,
+		"inviteCode":  ghInvite.Code,
+	})
+	if status != consts.StatusOK || !bytes.Contains(ghCompleteBody, []byte(`"octocat"`)) {
+		t.Fatalf("提交邀请码完成 GitHub 注册失败: status=%d body=%s", status, ghCompleteBody)
 	}
 
 	// 切换至 Web OAuth 并确认响应不包含明文 Secret
@@ -1063,4 +1086,254 @@ func TestGitHubAvatarEndpoints(t *testing.T) {
 		t.Fatalf("清空自定义头像后应恢复 GitHub 头像: %+v", restoredView)
 	}
 }
+
+func setupPhase1EnvWithDB(t *testing.T) (*server.Hertz, store.UserStore, store.AdminStore, *testCodeCapture) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试库失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("表迁移失败: %v", err)
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login/oauth/access_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-gh-http"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    9901,
+				"login": "newghuser",
+				"name":  "New GH User",
+				"email": "newghuser@example.com",
+			})
+		case "/user/emails":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"email": "newghuser@example.com", "primary": true, "verified": true},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ghServer.Close)
+
+	cipher, _ := secret.NewAESGCMCipher("http-phase1-extra-key")
+	users := store.NewUserStore(db)
+	admin := store.NewAdminStore(db)
+	sessions := auth.NewRedisSessionStore(rdb)
+	capture := &testCodeCapture{}
+	authenticator := auth.NewAuthenticator(users, admin, sessions, capture, cipher, auth.NewGitHubClient(ghServer.URL, ghServer.URL), time.Hour)
+	srv := NewServer("127.0.0.1:0", &Deps{
+		Users:     users,
+		Admin:     admin,
+		Auth:      authenticator,
+		PublicURL: "http://127.0.0.1:8080",
+	})
+	return srv, users, admin, capture
+}
+
+func TestPasswordResetAdminUserStatusAndAnnouncementsHTTP(t *testing.T) {
+	ctx := context.Background()
+	srv, users, admin, capture := setupPhase1EnvWithDB(t)
+
+	// 注册首位 owner
+	_, _ = doJSONRequest(t, srv, "POST", "/api/auth/email-code", "", map[string]string{"email": "siteowner@example.com"})
+	status, ownerReg := doJSONRequest(t, srv, "POST", "/api/auth/register", "", map[string]string{
+		"username": "siteowner", "email": "siteowner@example.com", "password": "ownerpass1", "emailCode": capture.code,
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("注册 owner 失败: status=%d body=%s", status, ownerReg)
+	}
+	var ownerRes auth.LoginResult
+	_ = json.Unmarshal(ownerReg, &ownerRes)
+
+	// 启用邀请码注册
+	status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/register-config", ownerRes.Token, map[string]bool{"inviteRequired": true})
+	if status != consts.StatusOK {
+		t.Fatalf("开启邀请码失败: %d", status)
+	}
+
+	// 1. 密码重置 + 空密码迁移账号设密 + 吊销存量会话
+	migrated := &model.User{
+		Username: "migrated_http", Email: "migrated_http@example.com", PasswordHash: "", DisplayName: "Migrated HTTP", Role: "user",
+	}
+	if err := users.Create(ctx, migrated); err != nil {
+		t.Fatalf("写入迁移账号失败: %v", err)
+	}
+	status, _ = doJSONRequest(t, srv, "POST", "/api/auth/password-reset/code", "", map[string]string{"email": "migrated_http@example.com"})
+	if status != consts.StatusNoContent {
+		t.Fatalf("请求迁移账号重置验证码失败: %d", status)
+	}
+	status, _ = doJSONRequest(t, srv, "POST", "/api/auth/password-reset", "", map[string]string{
+		"email": "migrated_http@example.com", "emailCode": capture.code, "newPassword": "setPass!123",
+	})
+	if status != consts.StatusNoContent {
+		t.Fatalf("迁移账号设密失败: %d", status)
+	}
+	status, migLoginBody := doJSONRequest(t, srv, "POST", "/api/auth/login", "", map[string]string{
+		"account": "migrated_http", "password": "setPass!123",
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("迁移账号设密后登录失败: %d %s", status, migLoginBody)
+	}
+	var migRes auth.LoginResult
+	_ = json.Unmarshal(migLoginBody, &migRes)
+
+	// 再次重置密码应立即使 migRes.Token 失效
+	_, _ = doJSONRequest(t, srv, "POST", "/api/auth/password-reset/code", "", map[string]string{"email": "migrated_http@example.com"})
+	status, _ = doJSONRequest(t, srv, "POST", "/api/auth/password-reset", "", map[string]string{
+		"email": "migrated_http@example.com", "emailCode": capture.code, "newPassword": "setPass!456",
+	})
+	if status != consts.StatusNoContent {
+		t.Fatalf("第二次重置密码失败: %d", status)
+	}
+	status, _ = doJSONRequest(t, srv, "GET", "/api/users/me", migRes.Token, nil)
+	if status != consts.StatusUnauthorized {
+		t.Fatalf("重置密码后旧会话应返回 401，got %d", status)
+	}
+
+	// 2. GitHub Web OAuth 开启邀请码时必须走 /api/auth/github/complete-signup
+	_, _ = doJSONRequest(t, srv, "PUT", "/api/admin/github-auth", ownerRes.Token, map[string]any{
+		"enabled": true, "clientId": auth.DefaultGitHubClientID, "clientSecret": "oauth-secret-http",
+	})
+	status, authzRaw := doJSONRequest(t, srv, "POST", "/api/auth/github/oauth/authorize", "", map[string]string{"redirect": "/settings"})
+	if status != consts.StatusOK {
+		t.Fatalf("发起 OAuth 失败: %d %s", status, authzRaw)
+	}
+	var authzRes auth.GitHubOAuthAuthorizeResult
+	_ = json.Unmarshal(authzRaw, &authzRes)
+	status, cbRaw := doJSONRequest(t, srv, "POST", "/api/auth/github/oauth/callback", "", map[string]string{
+		"code": "oauth-code", "state": authzRes.State,
+	})
+	var cbRes auth.GitHubOAuthCallbackResult
+	_ = json.Unmarshal(cbRaw, &cbRes)
+	if status != consts.StatusOK || cbRes.Action != "invite_required" || cbRes.InviteToken == "" {
+		t.Fatalf("Web OAuth 首次注册应返回 invite_required: status=%d body=%s", status, cbRaw)
+	}
+	if status, _ = doJSONRequest(t, srv, "POST", "/api/auth/github/complete-signup", "", map[string]string{
+		"inviteToken": cbRes.InviteToken, "inviteCode": "WRONG",
+	}); status != consts.StatusBadRequest {
+		t.Fatalf("错误邀请码应返回 400，got %d", status)
+	}
+	_ = admin.CreateInvite(ctx, &model.InviteCode{Code: "OAUTH-INV-1", CreatedBy: ownerRes.User.ID})
+	status, ghDoneRaw := doJSONRequest(t, srv, "POST", "/api/auth/github/complete-signup", "", map[string]string{
+		"inviteToken": cbRes.InviteToken, "inviteCode": "OAUTH-INV-1",
+	})
+	if status != consts.StatusOK || !bytes.Contains(ghDoneRaw, []byte(`"newghuser"`)) {
+		t.Fatalf("凭有效邀请码完成 OAuth 注册失败: status=%d body=%s", status, ghDoneRaw)
+	}
+	if status, _ = doJSONRequest(t, srv, "POST", "/api/auth/github/complete-signup", "", map[string]string{
+		"inviteToken": cbRes.InviteToken, "inviteCode": "OAUTH-INV-1",
+	}); status != consts.StatusBadRequest {
+		t.Fatalf("已消费的 inviteToken 不可复用，got %d", status)
+	}
+
+	// 3. 管理员禁用/归档用户、权限防护、筛选与会话立即吊销
+	// 创建普通管理员以验证 non-owner admin 操作 owner 应返回 403
+	_ = admin.CreateInvite(ctx, &model.InviteCode{Code: "ADMIN-INV", CreatedBy: ownerRes.User.ID})
+	_, _ = doJSONRequest(t, srv, "POST", "/api/auth/email-code", "", map[string]string{"email": "subadmin@example.com"})
+	_, subAdminBody := doJSONRequest(t, srv, "POST", "/api/auth/register", "", map[string]string{
+		"username": "subadmin", "email": "subadmin@example.com", "password": "subadmin123", "emailCode": capture.code, "inviteCode": "ADMIN-INV",
+	})
+	var subAdminRes auth.LoginResult
+	_ = json.Unmarshal(subAdminBody, &subAdminRes)
+	status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/users/subadmin/role", ownerRes.Token, map[string]string{"role": "admin"})
+	if status != consts.StatusNoContent {
+		t.Fatalf("升级普通管理员失败: %d", status)
+	}
+
+	// 普通管理员不能禁用或归档 owner；管理员不能禁用或归档自己；最后一个 owner 不可被归档
+	if status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/users/siteowner/disabled", subAdminRes.Token, map[string]bool{"disabled": true}); status != consts.StatusForbidden {
+		t.Fatalf("普通管理员禁用 owner 应返回 403，got %d", status)
+	}
+	if status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/users/subadmin/disabled", subAdminRes.Token, map[string]bool{"disabled": true}); status != consts.StatusBadRequest {
+		t.Fatalf("自禁用应返回 400，got %d", status)
+	}
+	if status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/users/siteowner/archived", ownerRes.Token, map[string]bool{"archived": true}); status != consts.StatusBadRequest {
+		t.Fatalf("自归档应返回 400，got %d", status)
+	}
+
+	// 禁用并归档 migrated_http，校验会话踢下线、搜索隐藏、公开主页 404 及状态筛选
+	status, migReloginRaw := doJSONRequest(t, srv, "POST", "/api/auth/login", "", map[string]string{
+		"account": "migrated_http", "password": "setPass!456",
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("migrated_http 重登失败: %d", status)
+	}
+	var migRelogin auth.LoginResult
+	_ = json.Unmarshal(migReloginRaw, &migRelogin)
+
+	status, disBody := doJSONRequest(t, srv, "PUT", "/api/admin/users/migrated_http/disabled", ownerRes.Token, map[string]bool{"disabled": true})
+	if status != consts.StatusOK || !bytes.Contains(disBody, []byte(`"disabled":true`)) {
+		t.Fatalf("禁用用户失败: status=%d body=%s", status, disBody)
+	}
+	if status, _ = doJSONRequest(t, srv, "GET", "/api/users/me", migRelogin.Token, nil); status != consts.StatusUnauthorized {
+		t.Fatalf("被禁用用户的有效会话应立刻返回 401，got %d", status)
+	}
+	if status, _ = doJSONRequest(t, srv, "GET", "/api/users?q=migrated_http", ownerRes.Token, nil); status != consts.StatusOK {
+		t.Fatalf("搜索用户接口失败: %d", status)
+	}
+
+	status, archBody := doJSONRequest(t, srv, "PUT", "/api/admin/users/migrated_http/archived", ownerRes.Token, map[string]bool{"archived": true})
+	if status != consts.StatusOK || !bytes.Contains(archBody, []byte(`"archived":true`)) {
+		t.Fatalf("归档用户失败: status=%d body=%s", status, archBody)
+	}
+	if status, _ = doJSONRequest(t, srv, "GET", "/api/users/migrated_http", ownerRes.Token, nil); status != consts.StatusNotFound {
+		t.Fatalf("已归档用户公开主页应返回 404，got %d", status)
+	}
+	status, searchArch := doJSONRequest(t, srv, "GET", "/api/users?q=migrated_http", ownerRes.Token, nil)
+	if status != consts.StatusOK || string(bytes.TrimSpace(searchArch)) != "[]" {
+		t.Fatalf("已归档用户不应出现在成员搜索中，got status=%d body=%s", status, searchArch)
+	}
+
+	_, listUnarchived := doJSONRequest(t, srv, "GET", "/api/admin/users?status=unarchived", ownerRes.Token, nil)
+	_, listArchived := doJSONRequest(t, srv, "GET", "/api/admin/users?status=archived", ownerRes.Token, nil)
+	if bytes.Contains(listUnarchived, []byte(`"migrated_http"`)) || !bytes.Contains(listArchived, []byte(`"migrated_http"`)) {
+		t.Fatalf("状态筛选异常: unarchived=%s archived=%s", listUnarchived, listArchived)
+	}
+
+	// 取消归档并恢复启用后，恢复公开主页与登录
+	_, _ = doJSONRequest(t, srv, "PUT", "/api/admin/users/migrated_http/archived", ownerRes.Token, map[string]bool{"archived": false})
+	_, _ = doJSONRequest(t, srv, "PUT", "/api/admin/users/migrated_http/disabled", ownerRes.Token, map[string]bool{"disabled": false})
+	if status, _ = doJSONRequest(t, srv, "GET", "/api/users/migrated_http", ownerRes.Token, nil); status != consts.StatusOK {
+		t.Fatalf("恢复后公开主页应可用，got %d", status)
+	}
+	status, migRestoredRaw := doJSONRequest(t, srv, "POST", "/api/auth/login", "", map[string]string{
+		"account": "migrated_http", "password": "setPass!456",
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("恢复后应可重新登录，got %d", status)
+	}
+	var migRestored auth.LoginResult
+	_ = json.Unmarshal(migRestoredRaw, &migRestored)
+
+	// 4. 站点公告管理与登录页公开读取
+	status, pubAnn0 := doJSONRequest(t, srv, "GET", "/api/site/announcements", "", nil)
+	if status != consts.StatusOK || !bytes.Contains(pubAnn0, []byte(`"login":""`)) {
+		t.Fatalf("未设置公告时应返回空串: status=%d body=%s", status, pubAnn0)
+	}
+	if status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/announcements", migRestored.Token, map[string]string{"login": "hello"}); status != consts.StatusForbidden {
+		t.Fatalf("普通用户不可修改公告，got %d", status)
+	}
+	tooLong := bytes.Repeat([]byte("a"), 2001)
+	if status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/announcements", ownerRes.Token, map[string]string{"login": string(tooLong)}); status != consts.StatusBadRequest {
+		t.Fatalf("超过 2000 字符公告应返回 400，got %d", status)
+	}
+	status, updatedAnn := doJSONRequest(t, srv, "PUT", "/api/admin/announcements", ownerRes.Token, map[string]string{
+		"login": "  周末例行维护通知  ",
+	})
+	if status != consts.StatusOK || !bytes.Contains(updatedAnn, []byte("周末例行维护通知")) {
+		t.Fatalf("保存站点公告失败: status=%d body=%s", status, updatedAnn)
+	}
+	status, pubAnn1 := doJSONRequest(t, srv, "GET", "/api/site/announcements", "", nil)
+	if status != consts.StatusOK || !bytes.Contains(pubAnn1, []byte("周末例行维护通知")) {
+		t.Fatalf("公开读取站点公告失败: status=%d body=%s", status, pubAnn1)
+	}
+}
+
 

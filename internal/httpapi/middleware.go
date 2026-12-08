@@ -67,6 +67,14 @@ func (d *Deps) requireAuth(ctx context.Context, c *app.RequestContext) {
 	}
 	user, err := d.Auth.ResolveSession(ctx, token)
 	if err != nil {
+		if errors.Is(err, auth.ErrAccountArchived) {
+			respondError(c, consts.StatusUnauthorized, "该账号已归档，登录会话已失效")
+			return
+		}
+		if errors.Is(err, auth.ErrAccountDisabled) {
+			respondError(c, consts.StatusUnauthorized, "该账号已被禁用，登录会话已失效")
+			return
+		}
 		if errors.Is(err, auth.ErrInvalidState) || errors.Is(err, store.ErrNotFound) {
 			respondError(c, consts.StatusUnauthorized, "登录状态已过期，请重新登录")
 			return

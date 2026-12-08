@@ -296,3 +296,130 @@ func TestUserStoreIdentityBindingAndEmailUpdate(t *testing.T) {
 	}
 }
 
+func TestUserDisableArchiveAndCreateWithIdentityAndInvite(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	users := NewUserStore(db)
+	admin := NewAdminStore(db)
+
+	owner1 := &model.User{Username: "owner1", Email: "owner1@example.com", PasswordHash: "h1", DisplayName: "Owner One"}
+	if err := users.CreateWithInvite(ctx, owner1, "", true); err != nil {
+		t.Fatalf("创建首位 owner 失败: %v", err)
+	}
+	if err := admin.CreateInvite(ctx, &model.InviteCode{Code: "MEM-INV-1", CreatedBy: owner1.ID}); err != nil {
+		t.Fatalf("创建邀请码失败: %v", err)
+	}
+	member := &model.User{Username: "member1", Email: "member1@example.com", PasswordHash: "h2", DisplayName: "Member One"}
+	if err := users.CreateWithInvite(ctx, member, "MEM-INV-1", true); err != nil {
+		t.Fatalf("创建普通成员失败: %v", err)
+	}
+
+	// 仅一名活跃 owner 时，不允许禁用、归档或降级
+	if _, err := users.SetDisabled(ctx, "owner1", true); !errors.Is(err, ErrLastOwner) {
+		t.Fatalf("禁用唯一活跃 owner 期望 ErrLastOwner，got %v", err)
+	}
+	if _, err := users.SetArchived(ctx, "owner1", true); !errors.Is(err, ErrLastOwner) {
+		t.Fatalf("归档唯一活跃 owner 期望 ErrLastOwner，got %v", err)
+	}
+	if err := users.UpdateRole(ctx, "owner1", "admin"); !errors.Is(err, ErrLastOwner) {
+		t.Fatalf("降级唯一活跃 owner 期望 ErrLastOwner，got %v", err)
+	}
+
+	// 将 member1 升级为 owner 后再禁用 member1：由于 member1 不再活跃，owner1 依然受保护
+	if err := users.UpdateRole(ctx, "member1", "owner"); err != nil {
+		t.Fatalf("提升 member1 为 owner 失败: %v", err)
+	}
+	disabledMember, err := users.SetDisabled(ctx, "member1", true)
+	if err != nil || !disabledMember.Disabled {
+		t.Fatalf("禁用第二名 owner 失败: (%+v, %v)", disabledMember, err)
+	}
+	if _, err := users.SetDisabled(ctx, "owner1", true); !errors.Is(err, ErrLastOwner) {
+		t.Fatalf("第二名 owner 已禁用时，owner1 仍不能被禁用，got %v", err)
+	}
+	if _, err := users.SetArchived(ctx, "owner1", true); !errors.Is(err, ErrLastOwner) {
+		t.Fatalf("第二名 owner 已禁用时，owner1 仍不能被归档，got %v", err)
+	}
+
+	// 启用 member1 使存在两名活跃 owner 后，即可禁用/归档 owner1
+	if _, err := users.SetDisabled(ctx, "member1", false); err != nil {
+		t.Fatalf("重新启用 member1 失败: %v", err)
+	}
+	archivedOwner1, err := users.SetArchived(ctx, "owner1", true)
+	if err != nil || archivedOwner1.ArchivedAt == nil {
+		t.Fatalf("归档 owner1 失败: (%+v, %v)", archivedOwner1, err)
+	}
+
+	// 再创建并禁用一名普通用户，校验 Search 排除禁用/归档用户而 ListAll/Find 保留
+	if err := admin.CreateInvite(ctx, &model.InviteCode{Code: "MEM-INV-2", CreatedBy: member.ID}); err != nil {
+		t.Fatalf("创建邀请码失败: %v", err)
+	}
+	regular := &model.User{Username: "regular2", Email: "regular2@example.com", PasswordHash: "h3", DisplayName: "Regular Two"}
+	if err := users.CreateWithInvite(ctx, regular, "MEM-INV-2", true); err != nil {
+		t.Fatalf("创建普通用户失败: %v", err)
+	}
+	if _, err := users.SetDisabled(ctx, "regular2", true); err != nil {
+		t.Fatalf("禁用普通用户失败: %v", err)
+	}
+
+	searchRes, err := users.Search(ctx, "")
+	if err != nil {
+		t.Fatalf("SearchUsers 失败: %v", err)
+	}
+	if len(searchRes) != 1 || searchRes[0].Username != "member1" {
+		t.Fatalf("Search 应仅返回活跃非归档用户 member1，got %+v", searchRes)
+	}
+	if u, err := users.FindByUsername(ctx, "owner1"); err != nil || u.ArchivedAt == nil {
+		t.Fatalf("FindByUsername 仍应能查询归档用户，got (%+v, %v)", u, err)
+	}
+	if u, err := users.FindByEmail(ctx, "owner1@example.com"); err != nil || u.ArchivedAt == nil {
+		t.Fatalf("FindByEmail 仍应能查询归档用户，got (%+v, %v)", u, err)
+	}
+	allUsers, err := users.ListAll(ctx)
+	if err != nil || len(allUsers) != 3 {
+		t.Fatalf("ListAll 应返回全部 3 名用户，got len=%d err=%v", len(allUsers), err)
+	}
+
+	// 取消归档 owner1 应清空 ArchivedAt 并重新出现在 Search
+	restored, err := users.SetArchived(ctx, "owner1", false)
+	if err != nil || restored.ArchivedAt != nil {
+		t.Fatalf("取消归档 owner1 失败: (%+v, %v)", restored, err)
+	}
+	searchAfterRestore, _ := users.Search(ctx, "owner1")
+	if len(searchAfterRestore) != 1 || searchAfterRestore[0].Username != "owner1" {
+		t.Fatalf("取消归档后 Search 应能搜到 owner1，got %+v", searchAfterRestore)
+	}
+
+	// 测试 CreateWithIdentityAndInvite：无效邀请码必须整事务回滚，不能遗留用户或外部身份
+	badGH := &model.User{Username: "badgh", Email: "badgh@example.com", DisplayName: "Bad GH"}
+	badIdent := &model.UserIdentity{Provider: "github", ExternalID: "gh-bad", ExternalLogin: "badgh"}
+	if err := users.CreateWithIdentityAndInvite(ctx, badGH, badIdent, "INVALID-CODE", true); !errors.Is(err, ErrInvalidInvite) {
+		t.Fatalf("无效邀请码期望 ErrInvalidInvite，got %v", err)
+	}
+	if _, err := users.FindByUsername(ctx, "badgh"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("事务回滚后不应遗留 badgh 用户，got %v", err)
+	}
+	if _, err := users.FindByIdentity(ctx, "github", "gh-bad"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("事务回滚后不应遗留 gh-bad 外部身份，got %v", err)
+	}
+
+	// 有效邀请码应原子提交用户、外部身份并核销邀请码
+	if err := admin.CreateInvite(ctx, &model.InviteCode{Code: "GH-INV-1", CreatedBy: member.ID}); err != nil {
+		t.Fatalf("创建 GitHub 邀请码失败: %v", err)
+	}
+	goodGH := &model.User{Username: "goodgh", Email: "goodgh@example.com", DisplayName: "Good GH"}
+	goodIdent := &model.UserIdentity{Provider: "github", ExternalID: "gh-good", ExternalLogin: "goodgh"}
+	if err := users.CreateWithIdentityAndInvite(ctx, goodGH, goodIdent, "GH-INV-1", true); err != nil {
+		t.Fatalf("CreateWithIdentityAndInvite 提交失败: %v", err)
+	}
+	if _, err := users.FindByIdentity(ctx, "github", "gh-good"); err != nil {
+		t.Fatalf("提交后应能查到外部身份，got %v", err)
+	}
+	// 同一邀请码不可重复使用
+	dupGH := &model.User{Username: "dupgh", Email: "dupgh@example.com", DisplayName: "Dup GH"}
+	dupIdent := &model.UserIdentity{Provider: "github", ExternalID: "gh-dup", ExternalLogin: "dupgh"}
+	if err := users.CreateWithIdentityAndInvite(ctx, dupGH, dupIdent, "GH-INV-1", true); !errors.Is(err, ErrInvalidInvite) {
+		t.Fatalf("已核销邀请码复用期望 ErrInvalidInvite，got %v", err)
+	}
+}
+
+

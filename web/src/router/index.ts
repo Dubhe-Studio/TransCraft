@@ -7,6 +7,7 @@ import { redirectTarget } from './redirect'
 import MainLayout from '../layouts/MainLayout.vue'
 import LoginPage from '../pages/LoginPage.vue'
 import RegisterPage from '../pages/RegisterPage.vue'
+import ResetPasswordPage from '../pages/ResetPasswordPage.vue'
 import GitHubCallbackPage from '../pages/GitHubCallbackPage.vue'
 import DashboardPage from '../pages/DashboardPage.vue'
 import ProjectNewPage from '../pages/ProjectNewPage.vue'
@@ -39,6 +40,7 @@ export const router = createRouter({
   routes: [
     { path: '/login', name: 'login', component: LoginPage, meta: { guest: true, titleKey: 'route.login' } },
     { path: '/register', name: 'register', component: RegisterPage, meta: { guest: true, titleKey: 'route.register' } },
+  { path: '/reset-password', name: 'reset-password', component: ResetPasswordPage, meta: { guest: true, titleKey: 'route.reset_password' } },
     { path: '/auth/github/callback', name: 'github-callback', component: GitHubCallbackPage, meta: { titleKey: 'route.github_callback' } },
     {
       path: '/',

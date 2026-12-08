@@ -89,6 +89,7 @@ func setupPhase4Server(t *testing.T) (*server.Hertz, *auth.Authenticator, *testC
 		projects, parts, trans, cipher, rdb,
 		vcs.NewCommandGitRunner(), nil,
 		vcs.SyncerOptions{
+			Admin:          admin,
 			WorkspaceDir:   filepath.Join(tmp, "work"),
 			AllowLocalRepo: true,
 		},
@@ -223,3 +224,117 @@ func TestPhase4VcsHTTPWorkflow(t *testing.T) {
 		t.Fatalf("合法签名 Webhook 触发同步失败: status=%d body=%s", goodHook.StatusCode(), goodHook.Body())
 	}
 }
+
+func TestPhase4AdminGitConfigAndPartOverridesHTTP(t *testing.T) {
+	srv, authenticator, capture, bareDir, _ := setupPhase4Server(t)
+
+	owner := registerTestUser(t, authenticator, capture, "gitcfgowner", "gco@example.com")
+	translator := registerTestUser(t, authenticator, capture, "gitcfguser", "gcu@example.com")
+
+	// 1. 普通用户禁止读写管理后台 Git 配置
+	if status, _ := doJSONRequest(t, srv, "GET", "/api/admin/git-config", translator.Token, nil); status != consts.StatusForbidden {
+		t.Fatalf("普通用户 GET /api/admin/git-config 应返回 403，got %d", status)
+	}
+	if status, _ := doJSONRequest(t, srv, "PUT", "/api/admin/git-config", translator.Token, map[string]any{
+		"authorName": "X", "authorEmail": "x@example.com", "pushMode": "pr",
+	}); status != consts.StatusForbidden {
+		t.Fatalf("普通用户 PUT /api/admin/git-config 应返回 403，got %d", status)
+	}
+
+	// 2. 管理员更新全局 Git 配置（令牌绝不回显明文）
+	status, putGitBody := doJSONRequest(t, srv, "PUT", "/api/admin/git-config", owner.Token, map[string]any{
+		"authorName":     "Global Bot",
+		"authorEmail":    "globalbot@example.com",
+		"githubToken":    "ghp_global_secret_http_888",
+		"pushMode":       "pr",
+		"prUseFork":      true,
+		"forkOwner":      "org-fork",
+		"prBranchPrefix": "tr",
+	})
+	if status != consts.StatusOK || bytes.Contains(putGitBody, []byte("ghp_global_secret_http_888")) {
+		t.Fatalf("保存全局 Git 配置异常: status=%d body=%s", status, putGitBody)
+	}
+	var gitCfg vcs.GitAdminConfig
+	if err := json.Unmarshal(putGitBody, &gitCfg); err != nil {
+		t.Fatalf("解析全局 Git 配置失败: %v", err)
+	}
+	if !gitCfg.HasToken || gitCfg.TokenSource != "database" || gitCfg.Source != "database" ||
+		gitCfg.PushMode != vcs.PushModePR || !gitCfg.PRUseFork || gitCfg.ForkOwner != "org-fork" || gitCfg.PRBranchPrefix != "tr" {
+		t.Fatalf("全局 Git 配置返回值不符合预期: %+v", gitCfg)
+	}
+
+	// 3. 创建项目与部件（继承全局配置），校验部件级 VCS 有效配置
+	_, projRaw := doJSONRequest(t, srv, "POST", "/api/projects", owner.Token, map[string]any{
+		"slug":              "cfgproj",
+		"name":              "CfgProj",
+		"namespace":         "demo",
+		"fileMask":          "assets/<namespace>/lang/*.json",
+		"templatePath":      "assets/<namespace>/lang/en_us.json",
+		"referenceLanguage": "en_us",
+	})
+	var proj projectDetailView
+	_ = json.Unmarshal(projRaw, &proj)
+
+	status, partRaw := doJSONRequest(t, srv, "POST", "/api/parts", owner.Token, map[string]any{
+		"projectId":  proj.ID,
+		"slug":       "modpart",
+		"name":       "Mod Part",
+		"namespace":  "demo",
+		"repoUrl":    bareDir,
+		"branch":     "main",
+		"pushMode":   "",
+		"prForkMode": "",
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("创建部件失败: status=%d body=%s", status, partRaw)
+	}
+	var part partView
+	_ = json.Unmarshal(partRaw, &part)
+
+	status, vcsStRaw := doJSONRequest(t, srv, "GET", fmt.Sprintf("/api/parts/%d/vcs/status", part.ID), owner.Token, nil)
+	if status != consts.StatusOK {
+		t.Fatalf("读取部件 VCS 状态失败: status=%d body=%s", status, vcsStRaw)
+	}
+	var vcsSt vcs.SyncStatus
+	_ = json.Unmarshal(vcsStRaw, &vcsSt)
+	if vcsSt.EffectivePushMode != vcs.PushModePR || vcsSt.PushModeSource != "site" ||
+		!vcsSt.EffectivePRUseFork || vcsSt.PRForkModeSource != "site" ||
+		vcsSt.EffectiveForkOwner != "org-fork" || vcsSt.EffectivePRBranch != "tr/modpart" {
+		t.Fatalf("部件继承全局推送配置不符合预期: %+v", vcsSt)
+	}
+
+	// 4. 更新部件覆盖策略并验证 PartDetail、ProjectProgress 与 VCS 状态一致
+	status, updPartRaw := doJSONRequest(t, srv, "PUT", fmt.Sprintf("/api/parts/%d", part.ID), owner.Token, map[string]any{
+		"projectId":  proj.ID,
+		"slug":       "modpart",
+		"name":       "Mod Part",
+		"namespace":  "demo",
+		"repoUrl":    bareDir,
+		"branch":     "main",
+		"pushMode":   "direct",
+		"prForkMode": "same_repo",
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("更新部件覆盖策略失败: status=%d body=%s", status, updPartRaw)
+	}
+
+	status, detailRaw := doJSONRequest(t, srv, "GET", fmt.Sprintf("/api/parts/%d", part.ID), owner.Token, nil)
+	if status != consts.StatusOK || !bytes.Contains(detailRaw, []byte(`"pushMode":"direct"`)) || !bytes.Contains(detailRaw, []byte(`"prForkMode":"same_repo"`)) {
+		t.Fatalf("PartDetail 未透出覆盖策略: status=%d body=%s", status, detailRaw)
+	}
+	status, progRaw := doJSONRequest(t, srv, "GET", fmt.Sprintf("/api/projects/%d/progress?lang=en_us", proj.ID), owner.Token, nil)
+	if status != consts.StatusOK || !bytes.Contains(progRaw, []byte(`"pushMode":"direct"`)) || !bytes.Contains(progRaw, []byte(`"prForkMode":"same_repo"`)) {
+		t.Fatalf("ProjectProgress 未透出覆盖策略: status=%d body=%s", status, progRaw)
+	}
+
+	status, vcsSt2Raw := doJSONRequest(t, srv, "GET", fmt.Sprintf("/api/parts/%d/vcs/status", part.ID), owner.Token, nil)
+	if status != consts.StatusOK {
+		t.Fatalf("重新读取部件 VCS 状态失败: %d", status)
+	}
+	var vcsSt2 vcs.SyncStatus
+	_ = json.Unmarshal(vcsSt2Raw, &vcsSt2)
+	if vcsSt2.EffectivePushMode != vcs.PushModeDirect || vcsSt2.PushModeSource != "part" || vcsSt2.PRForkModeSource != "part" || vcsSt2.EffectivePRUseFork {
+		t.Fatalf("部件覆盖生效状态异常: %+v", vcsSt2)
+	}
+}
+

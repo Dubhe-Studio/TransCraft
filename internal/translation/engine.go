@@ -69,6 +69,8 @@ type PartProgressView struct {
 	Namespace    string `json:"namespace"`
 	RepoURL      string `json:"repoUrl"`
 	Branch       string `json:"branch"`
+	PushMode     string `json:"pushMode"`
+	PRForkMode   string `json:"prForkMode"`
 	ForkOwner    string `json:"forkOwner"`
 	ForkBranch   string `json:"forkBranch"`
 	FileMask     string `json:"fileMask"`
@@ -632,6 +634,8 @@ func (e *Engine) PartProgressForProject(ctx context.Context, projectID uint64, l
 			Namespace:     p.Namespace,
 			RepoURL:       p.RepoURL,
 			Branch:        p.Branch,
+			PushMode:      p.PushMode,
+			PRForkMode:    p.PRForkMode,
 			ForkOwner:     p.ForkOwner,
 			ForkBranch:    p.ForkBranch,
 			FileMask:      p.FileMask,

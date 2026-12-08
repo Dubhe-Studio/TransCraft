@@ -14,6 +14,7 @@ import {
   type LocalTranslationStore,
 } from './weblateMigration.ts'
 import {
+  completeMockGitHubSignup,
   completeMockOAuthCallback,
   getGitHubAdminConfig,
   getGitHubPublicConfig,
@@ -29,6 +30,7 @@ import {
 } from './githubAuth.ts'
 import type {
   AdminUser,
+  GitAdminConfig,
   ImportResult,
   InviteCode,
   LanguageInfo,
@@ -39,7 +41,9 @@ import type {
   PartDetail,
   PartInput,
   PartMember,
+  PartPrForkMode,
   PartProgress,
+  PartPushMode,
   PartVcsStatus,
   PartVcsSyncResult,
   ProjectDetail,
@@ -48,6 +52,7 @@ import type {
   ProjectProgress,
   ProjectSummary,
   ProgressStats,
+  SiteAnnouncements,
   SiteGroup,
   SiteLinks,
   SmtpAdminConfig,
@@ -90,6 +95,19 @@ const mockSmtpState: SmtpAdminConfig & { password: string } = {
   from: '',
   useTls: true,
   source: 'none',
+}
+
+const mockGitConfigState: GitAdminConfig & { token: string } = {
+  authorName: 'TransCraft Bot',
+  authorEmail: 'transcraft@example.com',
+  hasToken: true,
+  tokenSource: 'file',
+  token: 'mock-site-git-token',
+  pushMode: 'direct',
+  prUseFork: false,
+  forkOwner: '',
+  prBranchPrefix: 'transcraft',
+  source: 'file',
 }
 
 const languages: LanguageInfo[] = [
@@ -191,6 +209,8 @@ const parts: Part[] = [
     namespace: 'create',
     repoUrl: 'https://github.com/Creators-of-Create/Create',
     branch: 'main',
+    pushMode: '',
+    prForkMode: '',
     forkOwner: '',
     forkBranch: '',
     // 文件掩码与模板文件置空表示从项目同步
@@ -205,6 +225,8 @@ const parts: Part[] = [
     namespace: 'farmersdelight',
     repoUrl: 'https://github.com/vectorwing/FarmersDelight',
     branch: '1.20',
+    pushMode: '',
+    prForkMode: '',
     forkOwner: '',
     forkBranch: '',
     fileMask: 'src/main/resources/assets/farmersdelight/lang/*.json',
@@ -218,6 +240,8 @@ const parts: Part[] = [
     namespace: 'ae2',
     repoUrl: 'https://github.com/AppliedEnergistics/Applied-Energistics-2',
     branch: 'main',
+    pushMode: '',
+    prForkMode: '',
     forkOwner: 'translator',
     forkBranch: 'zh_cn-translation',
     fileMask: 'src/main/resources/assets/ae2/lang/*.json',
@@ -561,11 +585,11 @@ const siteGroupData: SiteGroup[] = [
 ]
 
 const mockUsers: AdminUser[] = [
-  { ...demoUser, createdAt: '2026-08-01T09:00:00+08:00' },
-  { id: 2, username: 'dev-li', displayName: '李开发', avatarUrl: '', role: 'user', primaryLanguage: 'zh_cn', secondaryLanguages: [], email: 'dev-li@example.com', emailBound: true, hasPassword: true, github: null, createdAt: '2026-08-12T14:30:00+08:00' },
-  { id: 3, username: 'alice', displayName: 'Alice', avatarUrl: '', role: 'user', primaryLanguage: 'en_us', secondaryLanguages: ['zh_cn'], email: 'alice@example.com', emailBound: true, hasPassword: true, github: null, createdAt: '2026-09-02T20:15:00+08:00' },
-  { id: 4, username: 'bob', displayName: 'Bob', avatarUrl: '', role: 'user', primaryLanguage: 'en_us', secondaryLanguages: [], email: 'bob@example.com', emailBound: true, hasPassword: true, github: null, createdAt: '2026-09-20T08:45:00+08:00' },
-  { id: 5, username: 'carol', displayName: 'Carol', avatarUrl: '', role: 'user', primaryLanguage: 'ja_jp', secondaryLanguages: ['en_us'], email: 'carol@example.com', emailBound: true, hasPassword: true, github: null, createdAt: '2026-10-01T11:00:00+08:00' },
+  { ...demoUser, disabled: false, archived: false, archivedAt: '', createdAt: '2026-08-01T09:00:00+08:00' },
+  { id: 2, username: 'dev-li', displayName: '李开发', avatarUrl: '', role: 'user', primaryLanguage: 'zh_cn', secondaryLanguages: [], email: 'dev-li@example.com', emailBound: true, hasPassword: true, github: null, disabled: false, archived: false, archivedAt: '', createdAt: '2026-08-12T14:30:00+08:00' },
+  { id: 3, username: 'alice', displayName: 'Alice', avatarUrl: '', role: 'user', primaryLanguage: 'en_us', secondaryLanguages: ['zh_cn'], email: 'alice@example.com', emailBound: true, hasPassword: true, github: null, disabled: false, archived: false, archivedAt: '', createdAt: '2026-09-02T20:15:00+08:00' },
+  { id: 4, username: 'bob', displayName: 'Bob', avatarUrl: '', role: 'user', primaryLanguage: 'en_us', secondaryLanguages: [], email: 'bob@example.com', emailBound: true, hasPassword: true, github: null, disabled: false, archived: false, archivedAt: '', createdAt: '2026-09-20T08:45:00+08:00' },
+  { id: 5, username: 'carol', displayName: 'Carol', avatarUrl: '', role: 'user', primaryLanguage: 'ja_jp', secondaryLanguages: ['en_us'], email: 'carol@example.com', emailBound: true, hasPassword: true, github: null, disabled: false, archived: false, archivedAt: '', createdAt: '2026-10-01T11:00:00+08:00' },
 ]
 
 const mockCustomAvatars = new Map<number, string>()
@@ -608,6 +632,43 @@ let siteLinkConfig: SiteLinks = {
   support: '',
 }
 
+let siteAnnouncementsConfig: SiteAnnouncements = {
+  login: '',
+}
+
+function normalizePartPushMode(raw: unknown): PartPushMode {
+  return raw === 'direct' || raw === 'pr' ? raw : ''
+}
+
+function normalizePartPrForkMode(raw: unknown): PartPrForkMode {
+  return raw === 'fork' || raw === 'same_repo' ? raw : ''
+}
+
+function resolveMockPushBehavior(part: Part) {
+  const effectivePushMode = part.pushMode || mockGitConfigState.pushMode
+  const pushModeSource = part.pushMode ? ('part' as const) : ('site' as const)
+  let effectivePrUseFork = mockGitConfigState.prUseFork
+  let prForkModeSource: 'part' | 'site' = 'site'
+  if (part.prForkMode === 'fork') {
+    effectivePrUseFork = true
+    prForkModeSource = 'part'
+  } else if (part.prForkMode === 'same_repo') {
+    effectivePrUseFork = false
+    prForkModeSource = 'part'
+  }
+  const effectiveForkOwner = part.forkOwner || mockGitConfigState.forkOwner
+  const prefix = mockGitConfigState.prBranchPrefix || 'transcraft'
+  const effectivePrBranch = part.forkBranch || `${prefix}/${part.slug}`
+  return {
+    effectivePushMode,
+    pushModeSource,
+    effectivePrUseFork,
+    prForkModeSource,
+    effectiveForkOwner,
+    effectivePrBranch,
+  }
+}
+
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.statusCode = status
   if (status === 204) {
@@ -647,22 +708,31 @@ function hasToken(req: IncomingMessage): boolean {
 const mockPartVcsState = new Map<number, PartVcsStatus>()
 
 function getMockPartVcsStatus(part: Part): PartVcsStatus {
+  const behavior = resolveMockPushBehavior(part)
   const existing = mockPartVcsState.get(part.id)
   if (existing) {
     return {
       ...existing,
       repoUrl: part.repoUrl,
       branch: part.branch,
+      pushMode: part.pushMode,
+      prForkMode: part.prForkMode,
       forkOwner: part.forkOwner,
       forkBranch: part.forkBranch,
+      ...behavior,
+      hasToken: mockGitConfigState.hasToken || existing.tokenSource === 'part',
+      tokenSource: existing.tokenSource === 'part' ? 'part' : mockGitConfigState.hasToken ? 'site' : 'none',
     }
   }
   const initial: PartVcsStatus = {
     partId: part.id,
     repoUrl: part.repoUrl,
     branch: part.branch,
+    pushMode: part.pushMode,
+    prForkMode: part.prForkMode,
     forkOwner: part.forkOwner,
     forkBranch: part.forkBranch,
+    ...behavior,
     lastSyncedCommit: 'a1b2c3d4e5f6',
     lastSyncedAt: '2026-12-03T12:00:00Z',
     lastSyncStatus: 'synced',
@@ -670,8 +740,8 @@ function getMockPartVcsStatus(part: Part): PartVcsStatus {
     pullRequestUrl: part.forkOwner ? `https://github.com/Creators-of-Create/Create/pull/${part.id + 10}` : '',
     pullRequestNumber: part.forkOwner ? part.id + 10 : 0,
     pendingTranslations: 2,
-    hasToken: true,
-    tokenSource: 'site',
+    hasToken: mockGitConfigState.hasToken,
+    tokenSource: mockGitConfigState.hasToken ? 'site' : 'none',
   }
   mockPartVcsState.set(part.id, initial)
   return initial
@@ -736,6 +806,10 @@ async function route(
     sendJson(res, 200, siteLinkConfig)
     return
   }
+  if (req.method === 'GET' && path === '/api/site/announcements') {
+    sendJson(res, 200, siteAnnouncementsConfig)
+    return
+  }
   if (req.method === 'GET' && path === '/api/auth/github/config') {
     sendJson(res, 200, getGitHubPublicConfig())
     return
@@ -756,10 +830,14 @@ async function route(
       sendJson(res, 400, { message: '缺少设备授权码' })
       return
     }
-    const result = pollMockDeviceFlow(deviceCode, mockUsers, demoToken, (user) => {
+    const result = pollMockDeviceFlow(deviceCode, mockUsers, demoToken, inviteRequired, (user) => {
       sessionUser = user
     })
-    sendJson(res, 200, result)
+    if (result.error || !result.data) {
+      sendJson(res, result.status ?? 400, { message: result.error ?? '查询 GitHub 设备授权失败' })
+      return
+    }
+    sendJson(res, 200, result.data)
     return
   }
   if (req.method === 'POST' && path === '/api/auth/github/oauth/authorize') {
@@ -783,6 +861,7 @@ async function route(
       mockUsers,
       demoToken,
       current,
+      inviteRequired,
       (user) => {
         sessionUser = user
       },
@@ -797,6 +876,27 @@ async function route(
     sendJson(res, 200, result.data)
     return
   }
+  if (req.method === 'POST' && path === '/api/auth/github/complete-signup') {
+    const body = await readBody(req)
+    const inviteToken = typeof body.inviteToken === 'string' ? body.inviteToken.trim() : ''
+    const inviteCode = typeof body.inviteCode === 'string' ? body.inviteCode.trim() : ''
+    const result = completeMockGitHubSignup(
+      inviteToken,
+      inviteCode,
+      mockUsers,
+      demoToken,
+      inviteList,
+      (user) => {
+        sessionUser = user
+      },
+    )
+    if (result.error || !result.data) {
+      sendJson(res, result.status ?? 400, { message: result.error ?? '完成 GitHub 注册失败' })
+      return
+    }
+    sendJson(res, 200, result.data)
+    return
+  }
 
   if (req.method === 'POST' && path === '/api/auth/login') {
     const body = await readBody(req)
@@ -804,8 +904,28 @@ async function route(
       sendJson(res, 400, { message: '账号与密码不能为空' })
       return
     }
-    sessionUser = demoUser
-    const result: LoginResult = { token: demoToken, user: demoUser }
+    const account = body.account.trim().toLowerCase()
+    const matched = mockUsers.find(
+      (u) => u.username.toLowerCase() === account || u.email.toLowerCase() === account,
+    )
+    if (matched) {
+      if (matched.archived) {
+        sendJson(res, 401, { message: '该账号已被归档，请联系管理员处理' })
+        return
+      }
+      if (matched.disabled) {
+        sendJson(res, 401, { message: '该账号已被禁用，请联系管理员处理' })
+        return
+      }
+      if (!matched.hasPassword) {
+        sendJson(res, 401, { message: '该账号尚未设置密码，请使用「忘记密码 / 邮箱验证码设密码」或绑定方式登录' })
+        return
+      }
+      sessionUser = withResolvedAvatar(matched)
+    } else {
+      sessionUser = demoUser
+    }
+    const result: LoginResult = { token: demoToken, user: sessionUser }
     sendJson(res, 200, result)
     return
   }
@@ -850,6 +970,42 @@ async function route(
     if (typeof body.email !== 'string' || !body.email.includes('@')) {
       sendJson(res, 400, { message: '邮箱格式不正确' })
       return
+    }
+    sendJson(res, 204, undefined)
+    return
+  }
+
+  if (req.method === 'POST' && path === '/api/auth/password-reset/code') {
+    const body = await readBody(req)
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+    if (!email.includes('@')) {
+      sendJson(res, 400, { message: '邮箱格式不正确' })
+      return
+    }
+    if (email.endsWith('@users.noreply.github.com') || email.endsWith('@migrated.transcraft.local')) {
+      sendJson(res, 400, { message: '占位邮箱不支持重置密码，请先登录设置页绑定真实邮箱' })
+      return
+    }
+    sendJson(res, 204, undefined)
+    return
+  }
+
+  if (req.method === 'POST' && path === '/api/auth/password-reset') {
+    const body = await readBody(req)
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+    const emailCode = typeof body.emailCode === 'string' ? body.emailCode.trim() : ''
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : ''
+    if (!email.includes('@') || !emailCode || newPassword.length < 6) {
+      sendJson(res, 400, { message: '请填写有效邮箱、验证码与至少 6 位新密码' })
+      return
+    }
+    const matched = mockUsers.find((u) => u.email.toLowerCase() === email && u.emailBound)
+    if (matched) {
+      if (matched.archived || matched.disabled) {
+        sendJson(res, 403, { message: '该账号当前状态不允许重置密码' })
+        return
+      }
+      matched.hasPassword = true
     }
     sendJson(res, 204, undefined)
     return
@@ -999,6 +1155,7 @@ async function route(
     if (!requireAuth(req, res)) return
     const q = queryParam(req, 'q').trim().toLowerCase()
     const list: UserOption[] = mockUsers
+      .filter((u) => !u.archived && !u.disabled)
       .map((u) => withResolvedAvatar(u.username === sessionUser.username ? { ...u, ...sessionUser } : u))
       .filter((u) => !q || u.username.toLowerCase().includes(q) || u.displayName.toLowerCase().includes(q))
       .map((u) => ({
@@ -1014,9 +1171,12 @@ async function route(
   if (req.method === 'GET' && userHomeMatch) {
     if (!requireAuth(req, res)) return
     const name = decodeURIComponent(userHomeMatch[1])
-    const baseRaw = name === sessionUser.username
-      ? sessionUser
-      : mockUsers.find((u) => u.username === name)
+    const found = mockUsers.find((u) => u.username === name)
+    if (found?.archived) {
+      sendJson(res, 404, { message: '用户不存在' })
+      return
+    }
+    const baseRaw = name === sessionUser.username ? sessionUser : found
     if (!baseRaw) {
       sendJson(res, 404, { message: '用户不存在' })
       return
@@ -1421,6 +1581,8 @@ async function route(
       namespace: input.namespace,
       repoUrl: input.repoUrl,
       branch: typeof input.branch === 'string' && input.branch ? input.branch : 'main',
+      pushMode: normalizePartPushMode(input.pushMode),
+      prForkMode: normalizePartPrForkMode(input.prForkMode),
       forkOwner: typeof input.forkOwner === 'string' ? input.forkOwner : '',
       forkBranch: typeof input.forkBranch === 'string' ? input.forkBranch : '',
       fileMask: typeof input.fileMask === 'string' ? input.fileMask : '',
@@ -1500,6 +1662,8 @@ async function route(
     found.namespace = body.namespace
     found.repoUrl = body.repoUrl
     found.branch = typeof body.branch === 'string' && body.branch ? body.branch : 'main'
+    found.pushMode = normalizePartPushMode(body.pushMode)
+    found.prForkMode = normalizePartPrForkMode(body.prForkMode)
     found.forkOwner = typeof body.forkOwner === 'string' ? body.forkOwner : ''
     found.forkBranch = typeof body.forkBranch === 'string' ? body.forkBranch : ''
     found.fileMask = typeof body.fileMask === 'string' ? body.fileMask : ''
@@ -2116,7 +2280,21 @@ async function route(
 
   if (req.method === 'GET' && path === '/api/admin/users') {
     if (!requireAdmin(req, res)) return
-    const list = mockUsers.map((u) => withResolvedAvatar(u.username === sessionUser.username ? { ...u, ...sessionUser } : u))
+    const statusFilter = queryParam(req, 'status').trim().toLowerCase()
+    const list = mockUsers
+      .filter((u) => {
+        switch (statusFilter) {
+          case 'unarchived':
+            return !u.archived
+          case 'disabled':
+            return !u.archived && u.disabled
+          case 'archived':
+            return u.archived
+          default:
+            return true
+        }
+      })
+      .map((u) => withResolvedAvatar(u.username === sessionUser.username ? { ...u, ...sessionUser } : u))
     sendJson(res, 200, list)
     return
   }
@@ -2140,6 +2318,61 @@ async function route(
       sessionUser = { ...sessionUser, role: body.role }
     }
     sendJson(res, 204, undefined)
+    return
+  }
+
+  const disabledMatch = /^\/api\/admin\/users\/([^/]+)\/disabled$/.exec(path)
+  if (req.method === 'PUT' && disabledMatch) {
+    if (!requireAdmin(req, res)) return
+    const name = decodeURIComponent(disabledMatch[1])
+    const body = await readBody(req)
+    if (typeof body.disabled !== 'boolean') {
+      sendJson(res, 400, { message: '请求参数格式错误' })
+      return
+    }
+    const found = mockUsers.find((u) => u.username === name)
+    if (!found) {
+      sendJson(res, 404, { message: '用户不存在' })
+      return
+    }
+    if (body.disabled && found.username === sessionUser.username) {
+      sendJson(res, 400, { message: '不能禁用当前登录账号' })
+      return
+    }
+    if (found.role === 'owner' && sessionUser.role !== 'owner') {
+      sendJson(res, 403, { message: '只有站点所有者可以修改所有者账号状态' })
+      return
+    }
+    found.disabled = body.disabled
+    sendJson(res, 200, withResolvedAvatar(found))
+    return
+  }
+
+  const archivedMatch = /^\/api\/admin\/users\/([^/]+)\/archived$/.exec(path)
+  if (req.method === 'PUT' && archivedMatch) {
+    if (!requireAdmin(req, res)) return
+    const name = decodeURIComponent(archivedMatch[1])
+    const body = await readBody(req)
+    if (typeof body.archived !== 'boolean') {
+      sendJson(res, 400, { message: '请求参数格式错误' })
+      return
+    }
+    const found = mockUsers.find((u) => u.username === name)
+    if (!found) {
+      sendJson(res, 404, { message: '用户不存在' })
+      return
+    }
+    if (body.archived && found.username === sessionUser.username) {
+      sendJson(res, 400, { message: '不能归档当前登录账号' })
+      return
+    }
+    if (found.role === 'owner' && sessionUser.role !== 'owner') {
+      sendJson(res, 403, { message: '只有站点所有者可以归档或恢复所有者账号' })
+      return
+    }
+    found.archived = body.archived
+    found.archivedAt = body.archived ? new Date().toISOString() : ''
+    sendJson(res, 200, withResolvedAvatar(found))
     return
   }
 
@@ -2255,6 +2488,19 @@ async function route(
     return
   }
 
+  if (req.method === 'PUT' && path === '/api/admin/announcements') {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    const login = typeof body.login === 'string' ? body.login.trim() : ''
+    if ([...login].length > 2000) {
+      sendJson(res, 400, { message: '登录界面公告内容不能超过 2000 个字符' })
+      return
+    }
+    siteAnnouncementsConfig = { login }
+    sendJson(res, 200, siteAnnouncementsConfig)
+    return
+  }
+
   if (req.method === 'GET' && path === '/api/admin/github-auth') {
     if (!requireAdmin(req, res)) return
     sendJson(res, 200, getGitHubAdminConfig(requestOrigin(req)))
@@ -2278,6 +2524,52 @@ async function route(
       return
     }
     sendJson(res, 200, result.config)
+    return
+  }
+
+  if (req.method === 'GET' && path === '/api/admin/git-config') {
+    if (!requireAdmin(req, res)) return
+    const { token: _hidden, ...publicView } = mockGitConfigState
+    sendJson(res, 200, publicView)
+    return
+  }
+
+  if (req.method === 'PUT' && path === '/api/admin/git-config') {
+    if (!requireAdmin(req, res)) return
+    const body = await readBody(req)
+    const authorName = typeof body.authorName === 'string' && body.authorName.trim() ? body.authorName.trim() : 'TransCraft Bot'
+    const authorEmail = typeof body.authorEmail === 'string' && body.authorEmail.trim() ? body.authorEmail.trim() : 'transcraft@example.com'
+    if (!authorEmail.includes('@')) {
+      sendJson(res, 400, { message: 'Git 提交作者邮箱格式不正确' })
+      return
+    }
+    const pushMode = body.pushMode === 'pr' ? 'pr' : 'direct'
+    const prUseFork = Boolean(body.prUseFork)
+    const forkOwner = typeof body.forkOwner === 'string' ? body.forkOwner.trim() : ''
+    const rawPrefix = typeof body.prBranchPrefix === 'string' ? body.prBranchPrefix.trim().replace(/^\/+|\/+$/g, '') : ''
+    const prBranchPrefix = rawPrefix || 'transcraft'
+
+    if (body.clearToken) {
+      mockGitConfigState.token = ''
+      mockGitConfigState.tokenSource = 'none'
+    } else if (typeof body.githubToken === 'string' && body.githubToken.trim() !== '') {
+      mockGitConfigState.token = body.githubToken.trim()
+      mockGitConfigState.tokenSource = 'database'
+    } else if (mockGitConfigState.token !== '') {
+      mockGitConfigState.tokenSource = 'database'
+    } else {
+      mockGitConfigState.tokenSource = 'none'
+    }
+    mockGitConfigState.authorName = authorName
+    mockGitConfigState.authorEmail = authorEmail
+    mockGitConfigState.hasToken = mockGitConfigState.token !== ''
+    mockGitConfigState.pushMode = pushMode
+    mockGitConfigState.prUseFork = prUseFork
+    mockGitConfigState.forkOwner = forkOwner
+    mockGitConfigState.prBranchPrefix = prBranchPrefix
+    mockGitConfigState.source = 'database'
+    const { token: _hidden, ...publicView } = mockGitConfigState
+    sendJson(res, 200, publicView)
     return
   }
 

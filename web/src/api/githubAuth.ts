@@ -7,6 +7,7 @@ import type {
   GitHubOAuthAuthorizeResult,
   GitHubOAuthCallbackResult,
   GitHubPublicConfig,
+  LoginResult,
 } from './types'
 
 export const DEFAULT_GITHUB_CLIENT_ID = 'Ov23liVqWMFuycFQKwaJ'
@@ -38,3 +39,8 @@ export function authorizeGitHubOAuth(redirect?: string): Promise<GitHubOAuthAuth
 export function completeGitHubOAuth(code: string, state: string): Promise<GitHubOAuthCallbackResult> {
   return post<GitHubOAuthCallbackResult>('/auth/github/oauth/callback', { code, state })
 }
+
+export function completeGitHubSignup(inviteToken: string, inviteCode: string): Promise<LoginResult> {
+  return post<LoginResult>('/auth/github/complete-signup', { inviteToken, inviteCode })
+}
+

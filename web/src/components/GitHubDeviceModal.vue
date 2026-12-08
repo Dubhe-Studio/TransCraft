@@ -2,7 +2,7 @@
 import { onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Message } from '@arco-design/web-vue'
-import { pollGitHubDeviceFlow, startGitHubDeviceFlow } from '../api/githubAuth'
+import { completeGitHubSignup, pollGitHubDeviceFlow, startGitHubDeviceFlow } from '../api/githubAuth'
 import { pollBindGitHubDeviceFlow, startBindGitHubDeviceFlow } from '../api/user'
 import type { GitHubDeviceStart, LoginResult, UserProfile } from '../api/types'
 
@@ -23,6 +23,10 @@ const starting = ref(false)
 const deviceSession = ref<GitHubDeviceStart | null>(null)
 const expiresRemaining = ref(0)
 const deviceError = ref('')
+const inviteToken = ref('')
+const githubLogin = ref('')
+const inviteCode = ref('')
+const inviteSubmitting = ref(false)
 
 let pollTimer: number | undefined
 let countdownTimer: number | undefined
@@ -50,6 +54,10 @@ function resetState() {
   deviceSession.value = null
   deviceError.value = ''
   expiresRemaining.value = 0
+  inviteToken.value = ''
+  githubLogin.value = ''
+  inviteCode.value = ''
+  inviteSubmitting.value = false
 }
 
 function handleCancel() {
@@ -148,6 +156,16 @@ async function pollOnce(expectedSeq: number, deviceCode: string) {
       completing = false
       return
     }
+    if (result.status === 'invite_required') {
+      clearTimers()
+      if (!result.inviteToken) {
+        deviceError.value = t('github_auth.poll_failed')
+        return
+      }
+      inviteToken.value = result.inviteToken
+      githubLogin.value = result.githubLogin || ''
+      return
+    }
     handlePendingStatus(expectedSeq, deviceCode, result.status, result.interval)
   } catch (error) {
     if (unmounted || !props.visible || expectedSeq !== sessionSeq) {
@@ -156,6 +174,30 @@ async function pollOnce(expectedSeq: number, deviceCode: string) {
     console.error('查询 GitHub 设备授权状态失败:', error)
     clearTimers()
     deviceError.value = error instanceof Error ? error.message : t('github_auth.poll_failed')
+  }
+}
+
+async function submitInviteSignup() {
+  const code = inviteCode.value.trim()
+  if (!code) {
+    Message.warning(t('register.invite_required'))
+    return
+  }
+  if (inviteSubmitting.value) {
+    return
+  }
+  inviteSubmitting.value = true
+  try {
+    const login = await completeGitHubSignup(inviteToken.value, code)
+    completing = true
+    emit('update:visible', false)
+    emit('loginSuccess', login)
+    completing = false
+  } catch (error) {
+    console.error('GitHub 设备流邀请码注册完成失败:', error)
+    Message.error(error instanceof Error ? error.message : t('github_auth.invite_submit_failed'))
+  } finally {
+    inviteSubmitting.value = false
   }
 }
 
@@ -193,6 +235,10 @@ async function startDeviceAuthorization() {
   clearTimers()
   sessionSeq += 1
   completing = false
+  inviteToken.value = ''
+  githubLogin.value = ''
+  inviteCode.value = ''
+  inviteSubmitting.value = false
   const expectedSeq = sessionSeq
   starting.value = true
   try {
@@ -263,7 +309,28 @@ onUnmounted(() => {
     :mask-closable="false"
     @cancel="handleCancel"
   >
-    <div v-if="starting && !deviceSession" class="device-modal__loading">
+    <div v-if="inviteToken" class="device-modal">
+      <a-alert type="info" :show-icon="false">
+        {{ $t('github_auth.invite_required_desc', { account: githubLogin ? `@${githubLogin}` : 'GitHub' }) }}
+      </a-alert>
+      <a-form layout="vertical" :model="{ inviteCode }" @submit-success="submitInviteSignup">
+        <a-form-item field="inviteCode" :label="$t('register.invite_code')" hide-asterisk>
+          <a-input
+            v-model="inviteCode"
+            :placeholder="$t('register.invite_code_placeholder')"
+            allow-clear
+          />
+        </a-form-item>
+        <div class="device-modal__invite-actions">
+          <a-button @click="handleCancel">{{ $t('common.cancel') }}</a-button>
+          <a-button type="primary" html-type="submit" :loading="inviteSubmitting">
+            {{ $t('github_auth.invite_submit') }}
+          </a-button>
+        </div>
+      </a-form>
+    </div>
+
+    <div v-else-if="starting && !deviceSession" class="device-modal__loading">
       <a-spin />
       <span>{{ $t('github_auth.device_preparing') }}</span>
     </div>
@@ -378,5 +445,12 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.device-modal__invite-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
 }
 </style>

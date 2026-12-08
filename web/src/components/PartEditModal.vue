@@ -33,6 +33,8 @@ const form = reactive<PartInput>({
   namespace: '',
   repoUrl: '',
   branch: 'main',
+  pushMode: '',
+  prForkMode: '',
   forkOwner: '',
   forkBranch: '',
   fileMask: '',
@@ -50,6 +52,8 @@ watch(() => props.part, (part) => {
   form.namespace = part.namespace
   form.repoUrl = part.repoUrl
   form.branch = part.branch
+  form.pushMode = part.pushMode || ''
+  form.prForkMode = part.prForkMode || ''
   form.forkOwner = part.forkOwner
   form.forkBranch = part.forkBranch
   form.fileMask = part.fileMask
@@ -82,6 +86,8 @@ async function submit(): Promise<boolean> {
       namespace,
       repoUrl,
       branch: form.branch.trim() || 'main',
+      pushMode: form.pushMode,
+      prForkMode: form.prForkMode,
       forkOwner: form.forkOwner.trim(),
       forkBranch: form.forkBranch.trim(),
       fileMask: fileMaskSync.value ? '' : form.fileMask.trim(),
@@ -134,10 +140,36 @@ function close() {
       <a-form-item :label="$t('part.branch')">
         <a-input v-model="form.branch" placeholder="main" allow-clear />
       </a-form-item>
-      <a-form-item :label="$t('part.fork_owner')" :extra="$t('part.fork_owner_hint')">
+      <a-form-item :label="$t('part.push_mode')" :extra="$t('part.push_mode_hint')">
+        <a-radio-group v-model="form.pushMode" type="button" size="small">
+          <a-radio value="">{{ $t('part.push_mode_inherit') }}</a-radio>
+          <a-radio value="direct">{{ $t('part.push_mode_direct') }}</a-radio>
+          <a-radio value="pr">{{ $t('part.push_mode_pr') }}</a-radio>
+        </a-radio-group>
+      </a-form-item>
+      <a-form-item
+        v-if="form.pushMode !== 'direct'"
+        :label="$t('part.pr_fork_mode')"
+        :extra="$t('part.pr_fork_mode_hint')"
+      >
+        <a-radio-group v-model="form.prForkMode" type="button" size="small">
+          <a-radio value="">{{ $t('part.pr_fork_mode_inherit') }}</a-radio>
+          <a-radio value="fork">{{ $t('part.pr_fork_mode_fork') }}</a-radio>
+          <a-radio value="same_repo">{{ $t('part.pr_fork_mode_same_repo') }}</a-radio>
+        </a-radio-group>
+      </a-form-item>
+      <a-form-item
+        v-if="form.pushMode !== 'direct' && form.prForkMode !== 'same_repo'"
+        :label="$t('part.fork_owner')"
+        :extra="$t('part.fork_owner_hint')"
+      >
         <a-input v-model="form.forkOwner" allow-clear />
       </a-form-item>
-      <a-form-item :label="$t('part.fork_branch')">
+      <a-form-item
+        v-if="form.pushMode !== 'direct'"
+        :label="$t('part.fork_branch')"
+        :extra="$t('part.fork_branch_hint')"
+      >
         <a-input v-model="form.forkBranch" allow-clear />
       </a-form-item>
 
