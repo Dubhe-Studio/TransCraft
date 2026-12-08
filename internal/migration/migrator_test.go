@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -179,3 +180,450 @@ func TestWeblateMigratorProbeMigrateAndRetry(t *testing.T) {
 		t.Fatalf("重试后 addons 中文译文未落库: (%+v, %v)", zhRows, tErr)
 	}
 }
+
+func TestWeblateMigratorRealAPIContracts(t *testing.T) {
+	ctx := context.Background()
+	var baseURL string
+	var sawDoubleEncodedCategory atomic.Bool
+
+	weblateServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Weblate-Version", "2026.11.2")
+
+		// 确认分类嵌套路径在发往 Weblate 时仍保留 %252F 双重转义（stdlib url.Parse 在 EscapedPath 一致时会省略 RawPath，因此直接校验 wire 级 RequestURI）
+		if strings.HasPrefix(r.RequestURI, "/api/components/anvilcraft/docs%252Fusage/translations/") ||
+			strings.HasPrefix(r.RequestURI, "/api/translations/anvilcraft/docs%252Fusage/en_US/units/") {
+			sawDoubleEncodedCategory.Store(true)
+		}
+
+		// 若客户端错误使用仓库语言码（en_us / zh_cn）请求 Weblate units 接口，模拟 Weblate 返回 404
+		reqPath := r.URL.EscapedPath()
+		switch reqPath {
+		case "/api/projects/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"count": 1,
+				"results": []map[string]any{
+					{
+						"slug":            "anvilcraft",
+						"name":            "Anvil-Dev/AnvilCraft",
+						"web":             baseURL + "/projects/anvilcraft/",
+						"source_language": map[string]any{"code": "en_US"},
+					},
+				},
+			})
+		case "/api/components/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"count": 3,
+				"results": []map[string]any{
+					{
+						"slug":             "1-21-1-6",
+						"name":             "1.21/1.6",
+						"url":              baseURL + "/api/components/anvilcraft/1-21-1-6/",
+						"translations_url": baseURL + "/api/components/anvilcraft/1-21-1-6/translations/",
+						"is_glossary":      false,
+						"project":          baseURL + "/api/projects/anvilcraft/",
+						"repo":             "https://github.com/Anvil-Dev/AnvilCraft",
+						"branch":           "1.21",
+						"filemask":         "src/main/resources/assets/anvilcraft/lang/*.json",
+						"template":         "src/main/resources/assets/anvilcraft/lang/en_us.json",
+						"source_language":  map[string]any{"code": "en_US"},
+					},
+					{
+						"slug":             "usage",
+						"name":             "Docs Usage",
+						"url":              baseURL + "/api/components/anvilcraft/docs%252Fusage/",
+						"translations_url": baseURL + "/api/components/anvilcraft/docs%252Fusage/translations/",
+						"is_glossary":      false,
+						"project":          baseURL + "/api/projects/anvilcraft/",
+						"repo":             "https://github.com/Anvil-Dev/AnvilCraft",
+						"branch":           "main",
+						"filemask":         "docs/*.json",
+						"template":         "docs/en_us.json",
+						"source_language":  map[string]any{"code": "en_US"},
+					},
+					{
+						"slug":             "glossary",
+						"name":             "Anvil-Dev/AnvilCraft",
+						"url":              baseURL + "/api/components/anvilcraft/glossary/",
+						"translations_url": baseURL + "/api/components/anvilcraft/glossary/translations/",
+						"is_glossary":      true,
+						"project":          baseURL + "/api/projects/anvilcraft/",
+						"filemask":         "glossary/*.tbx",
+						"source_language":  map[string]any{"code": "en_US"},
+					},
+				},
+			})
+		case "/api/users/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"count": 0, "results": []any{}})
+		case "/api/components/anvilcraft/1-21-1-6/translations/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"language_code":  "en_us",
+						"language":       map[string]any{"code": "en_US"},
+						"units_list_url": baseURL + "/api/translations/anvilcraft/1-21-1-6/en_US/units/",
+						"total":          1,
+					},
+					{
+						"language_code":  "zh_cn",
+						"language":       map[string]any{"code": "zh_Hans"},
+						"units_list_url": baseURL + "/api/translations/anvilcraft/1-21-1-6/zh_Hans/units/",
+						"total":          1,
+					},
+					{
+						"language_code":  "zh_meme",
+						"language":       map[string]any{"code": "zh_MEME"},
+						"units_list_url": baseURL + "/api/translations/anvilcraft/1-21-1-6/zh_MEME/units/",
+						"total":          1,
+					},
+				},
+			})
+		case "/api/components/anvilcraft/docs%252Fusage/translations/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"language_code":  "en_us",
+						"language":       map[string]any{"code": "en_US"},
+						"units_list_url": baseURL + "/api/translations/anvilcraft/docs%252Fusage/en_US/units/",
+						"total":          1,
+					},
+				},
+			})
+		case "/api/translations/anvilcraft/1-21-1-6/en_US/units/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"id": 101, "context": "item.anvilcraft.anvil", "source": []string{"Anvil"}, "target": []string{"Anvil"}, "approved": true},
+				},
+			})
+		case "/api/translations/anvilcraft/1-21-1-6/zh_Hans/units/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"id":             102,
+						"context":        "item.anvilcraft.anvil",
+						"source":         []string{"Anvil"},
+						"target":         []string{"铁砧"},
+						"approved":       true,
+						"has_suggestion": true,
+					},
+				},
+			})
+		case "/api/translations/anvilcraft/docs%252Fusage/en_US/units/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"id": 201, "context": "doc.intro", "source": []string{"Intro"}, "target": []string{"Intro"}, "approved": true},
+				},
+			})
+		case "/api/suggestions/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"unit":      baseURL + "/api/units/102/",
+						"target":    []string{"超级铁砧"},
+						"user":      baseURL + "/api/users/alice/",
+						"timestamp": "2026-12-01T10:00:00Z",
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type":   "client_error",
+				"errors": []map[string]any{{"code": "not_found", "detail": "Not found.", "attr": nil}},
+			})
+		}
+	}))
+	defer weblateServer.Close()
+	baseURL = weblateServer.URL
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试 SQLite 失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("迁移失败: %v", err)
+	}
+
+	users := store.NewUserStore(db)
+	projects := store.NewProjectStore(db)
+	parts := store.NewPartStore(db)
+	trans := store.NewTranslationStore(db)
+	tasks := store.NewMigrationTaskStore(db)
+
+	adminUser := &model.User{Username: "admin", Email: "admin@example.com", PasswordHash: "h", DisplayName: "Admin"}
+	_ = users.Create(ctx, adminUser)
+
+	migrator := NewMigrator(NewHTTPWeblateClient(), users, projects, parts, trans, tasks)
+
+	probe, err := migrator.Probe(ctx, weblateServer.URL, "tok")
+	if err != nil {
+		t.Fatalf("探测失败: %v", err)
+	}
+	if len(probe.Projects) != 1 || len(probe.Projects[0].Components) != 2 {
+		t.Fatalf("探测结果应过滤 glossary 并保留 2 个部件，got %+v", probe.Projects)
+	}
+	if probe.Projects[0].Components[0].Slug != "1-21-1-6" || probe.Projects[0].Components[1].Slug != "docs/usage" {
+		t.Fatalf("部件路径提取异常: %+v", probe.Projects[0].Components)
+	}
+
+	task, err := migrator.Start(ctx, adminUser, StartInput{
+		BaseURL:                   weblateServer.URL,
+		APIToken:                  "tok",
+		Components:                []string{"anvilcraft/1-21-1-6", "anvilcraft/docs/usage"},
+		IncludeApproved:           true,
+		IncludeSuggestions:        true,
+		PreferWeblateTranslations: true,
+		ConflictPolicy:            "skip",
+	})
+	if err != nil {
+		t.Fatalf("启动迁移失败: %v", err)
+	}
+	migrator.Wait()
+
+	doneTask, err := migrator.GetByID(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("读取迁移任务失败: %v", err)
+	}
+	if doneTask.Status != "completed" || doneTask.ImportedParts != 2 || doneTask.ImportedStrings != 3 || doneTask.ImportedSuggestions != 1 {
+		t.Fatalf("迁移结果异常: %+v", doneTask)
+	}
+	if !sawDoubleEncodedCategory.Load() {
+		t.Fatal("请求分类嵌套部件时未保留 %%252F 编码")
+	}
+
+	mainPart, err := parts.FindBySlugs(ctx, "anvilcraft", "1-21-1-6")
+	if err != nil {
+		t.Fatalf("查询导入部件失败: %v", err)
+	}
+	zhRows, err := trans.ListTranslations(ctx, mainPart.ID, "zh_cn")
+	if err != nil || len(zhRows) != 1 || zhRows[0].TargetText != "铁砧" {
+		t.Fatalf("中文译文未正确落库: (%+v, %v)", zhRows, err)
+	}
+	suggs, err := trans.ListSuggestions(ctx, mainPart.ID, "zh_cn", "item.anvilcraft.anvil")
+	if err != nil || len(suggs) != 1 || suggs[0].Username != "alice" || suggs[0].Text != "超级铁砧" {
+		t.Fatalf("Weblate 全局建议未正确导入: (%+v, %v)", suggs, err)
+	}
+}
+
+func TestWeblateClientPaginationAndOriginCheck(t *testing.T) {
+	ctx := context.Background()
+	var baseURL string
+	var evilURL string
+	var evilHit atomic.Bool
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHit.Store(true)
+		http.Error(w, "should not be contacted", http.StatusTeapot)
+	}))
+	defer evilSrv.Close()
+	evilURL = evilSrv.URL
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.EscapedPath() {
+		case "/api/components/":
+			if r.URL.Query().Get("page") == "2" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"next": nil,
+					"results": []map[string]any{
+						{"slug": "comp-2", "name": "Comp 2", "project": baseURL + "/api/projects/p1/"},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"next": baseURL + "/api/components/?page=2",
+				"results": []map[string]any{
+					{"slug": "comp-1", "name": "Comp 1", "project": baseURL + "/api/projects/p1/"},
+				},
+			})
+		case "/api/projects/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"next": evilURL + "/api/projects/?page=2",
+				"results": []map[string]any{
+					{"slug": "p1", "name": "P1"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	baseURL = srv.URL
+
+	client := NewHTTPWeblateClient()
+	comps, err := client.ListComponents(ctx, baseURL, "tok")
+	if err != nil || len(comps) != 2 || comps[0].Slug != "comp-1" || comps[1].Slug != "comp-2" {
+		t.Fatalf("分页拉取 Weblate 部件失败: (%+v, %v)", comps, err)
+	}
+	projs, err := client.ListProjects(ctx, baseURL, "tok")
+	if err != nil || len(projs) != 1 || projs[0].Slug != "p1" {
+		t.Fatalf("遇到跨源 next 分页链接时应安全截断并返回首页项目，got (%+v, %v)", projs, err)
+	}
+	if evilHit.Load() {
+		t.Fatal("不应向跨源 next 分页地址发起请求")
+	}
+}
+
+func TestWeblateMigratorSuggestionWarningRetryAndOverwrite(t *testing.T) {
+	ctx := context.Background()
+	var baseURL string
+	var failCategoryOnce atomic.Bool
+	var zhTarget atomic.Value
+	failCategoryOnce.Store(true)
+	zhTarget.Store("文档介绍")
+
+	weblateServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.EscapedPath() {
+		case "/api/projects/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"slug": "anvilcraft", "name": "AnvilCraft"},
+				},
+			})
+		case "/api/components/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"slug":             "usage",
+						"name":             "Docs Usage",
+						"url":              baseURL + "/api/components/anvilcraft/docs%252Fusage/",
+						"translations_url": baseURL + "/api/components/anvilcraft/docs%252Fusage/translations/",
+						"project":          baseURL + "/api/projects/anvilcraft/",
+						"branch":           "main",
+						"filemask":         "docs/*.json",
+						"template":         "docs/en_us.json",
+						"source_language":  map[string]any{"code": "en_US"},
+					},
+				},
+			})
+		case "/api/users/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"count": 0, "results": []any{}})
+		case "/api/components/anvilcraft/docs%252Fusage/translations/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"language_code":  "en_us",
+						"language":       map[string]any{"code": "en_US"},
+						"units_list_url": baseURL + "/api/translations/anvilcraft/docs%252Fusage/en_US/units/",
+						"total":          1,
+					},
+					{
+						"language_code":  "zh_cn",
+						"language":       map[string]any{"code": "zh_Hans"},
+						"units_list_url": baseURL + "/api/translations/anvilcraft/docs%252Fusage/zh_Hans/units/",
+						"total":          1,
+					},
+				},
+			})
+		case "/api/translations/anvilcraft/docs%252Fusage/en_US/units/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"id": 301, "context": "doc.title", "source": []string{"Docs"}, "target": []string{"Docs"}, "approved": true},
+				},
+			})
+		case "/api/translations/anvilcraft/docs%252Fusage/zh_Hans/units/":
+			if failCategoryOnce.Swap(false) {
+				http.Error(w, "upstream error", http.StatusBadGateway)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"id": 302, "context": "doc.title", "source": []string{"Docs"}, "target": []string{zhTarget.Load().(string)}, "approved": true},
+				},
+			})
+		case "/api/suggestions/":
+			http.Error(w, "suggestions unavailable", http.StatusBadGateway)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer weblateServer.Close()
+	baseURL = weblateServer.URL
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试 SQLite 失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("迁移失败: %v", err)
+	}
+
+	users := store.NewUserStore(db)
+	projects := store.NewProjectStore(db)
+	parts := store.NewPartStore(db)
+	trans := store.NewTranslationStore(db)
+	tasks := store.NewMigrationTaskStore(db)
+
+	adminUser := &model.User{Username: "admin", Email: "admin@example.com", PasswordHash: "h", DisplayName: "Admin"}
+	_ = users.Create(ctx, adminUser)
+
+	migrator := NewMigrator(NewHTTPWeblateClient(), users, projects, parts, trans, tasks)
+
+	task, err := migrator.Start(ctx, adminUser, StartInput{
+		BaseURL:                   baseURL,
+		APIToken:                  "tok",
+		Components:                []string{"anvilcraft/docs/usage"},
+		IncludeApproved:           true,
+		IncludeSuggestions:        true,
+		PreferWeblateTranslations: true,
+		ConflictPolicy:            "skip",
+	})
+	if err != nil {
+		t.Fatalf("启动迁移失败: %v", err)
+	}
+	migrator.Wait()
+
+	failedTask, err := migrator.GetByID(ctx, task.ID)
+	if err != nil || failedTask.Status != "failed" {
+		t.Fatalf("分类嵌套部件首次失败应进入 failed，got (%+v, %v)", failedTask, err)
+	}
+
+	// 重试失败的分类嵌套部件，且 ListSuggestions 仍失败时应在明细消息中附带提示
+	if _, err := migrator.Retry(ctx, adminUser, task.ID, "tok"); err != nil {
+		t.Fatalf("重试迁移失败: %v", err)
+	}
+	migrator.Wait()
+
+	retried, err := migrator.GetByID(ctx, task.ID)
+	if err != nil || retried.Status != "completed" || len(retried.Items) != 1 || retried.Items[0].Status != "done" {
+		t.Fatalf("重试后状态异常: (%+v, %v)", retried, err)
+	}
+	if !strings.Contains(retried.Items[0].Message, "（全局建议拉取失败，仅导入内联建议）") {
+		t.Fatalf("全局建议拉取失败时明细应包含降级提示，got %q", retried.Items[0].Message)
+	}
+	proj, err := projects.FindBySlug(ctx, "anvilcraft")
+	if err != nil || proj.Namespace != "docs-usage" {
+		t.Fatalf("导入项目的 Namespace 应归一化为 docs-usage，got (%+v, %v)", proj, err)
+	}
+
+	// 验证 overwrite 策略会覆盖已存在部件的译文
+	zhTarget.Store("文档介绍-已覆盖")
+	overwriteTask, err := migrator.Start(ctx, adminUser, StartInput{
+		BaseURL:                   baseURL,
+		APIToken:                  "tok",
+		Components:                []string{"anvilcraft/docs/usage"},
+		IncludeApproved:           true,
+		IncludeSuggestions:        true,
+		PreferWeblateTranslations: true,
+		ConflictPolicy:            "overwrite",
+	})
+	if err != nil {
+		t.Fatalf("启动覆盖迁移失败: %v", err)
+	}
+	migrator.Wait()
+
+	afterOverwrite, err := migrator.GetByID(ctx, overwriteTask.ID)
+	if err != nil || afterOverwrite.Status != "completed" {
+		t.Fatalf("覆盖迁移未完成: (%+v, %v)", afterOverwrite, err)
+	}
+	part, err := parts.FindBySlugs(ctx, "anvilcraft", "docs-usage")
+	if err != nil {
+		t.Fatalf("查询导入部件失败: %v", err)
+	}
+	zhRows, err := trans.ListTranslations(ctx, part.ID, "zh_cn")
+	if err != nil || len(zhRows) != 1 || zhRows[0].TargetText != "文档介绍-已覆盖" {
+		t.Fatalf("overwrite 策略未覆盖译文: (%+v, %v)", zhRows, err)
+	}
+}
+

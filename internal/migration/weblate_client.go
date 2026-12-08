@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,6 +36,9 @@ type WeblateProject struct {
 type WeblateComponent struct {
 	Slug               string `json:"slug"`
 	Name               string `json:"name"`
+	URL                string `json:"url"`
+	TranslationsURL    string `json:"translations_url"`
+	IsGlossary         bool   `json:"is_glossary"`
 	Repo               string `json:"repo"`
 	Branch             string `json:"branch"`
 	FileMask           string `json:"filemask"`
@@ -47,19 +51,26 @@ type WeblateComponent struct {
 
 // WeblateTranslation 描述部件下单个语言的翻译清单项。
 type WeblateTranslation struct {
+	// LanguageCode 为 Weblate API 路由使用的语言对象编码（如 en_US、zh_Hans）。
 	LanguageCode string
+	// RepoLanguageCode 为仓库内文件名使用的语言编码（如 en_us、zh_cn）。
+	RepoLanguageCode string
+	// UnitsListURL 为 Weblate 直接下发的单元列表接口地址，可避免拼接路由时出错。
+	UnitsListURL string
 	Total        int
 }
 
 // WeblateUnit 描述单个词条在特定语言下的原文、译文、审校状态及建议。
 type WeblateUnit struct {
-	Context     string
-	Key         string
-	Source      string
-	Target      string
-	Approved    bool
-	Translated  bool
-	Suggestions []WeblateSuggestion
+	ID            int64
+	Context       string
+	Key           string
+	Source        string
+	Target        string
+	Approved      bool
+	Translated    bool
+	HasSuggestion bool
+	Suggestions   []WeblateSuggestion
 }
 
 // WeblateSuggestion 描述尚未处理的外部翻译建议。
@@ -85,10 +96,12 @@ type WeblateClient interface {
 	ListProjects(ctx context.Context, baseURL, apiToken string) ([]WeblateProject, error)
 	// ListComponents 分页拉取全部部件清单。
 	ListComponents(ctx context.Context, baseURL, apiToken string) ([]WeblateComponent, error)
-	// ListTranslations 拉取指定部件下全部目标语言概览。
-	ListTranslations(ctx context.Context, baseURL, apiToken, projectSlug, componentSlug string) ([]WeblateTranslation, error)
-	// ListUnits 分页拉取指定部件在某个语言下的全部翻译单元（含待处理建议）。
-	ListUnits(ctx context.Context, baseURL, apiToken, projectSlug, componentSlug, langCode string) ([]WeblateUnit, error)
+	// ListTranslations 拉取指定部件下全部目标语言概览；优先使用 Weblate 下发的 translationsURL 以兼容分类嵌套路径。
+	ListTranslations(ctx context.Context, baseURL, apiToken, projectSlug, componentSlug, translationsURL string) ([]WeblateTranslation, error)
+	// ListUnits 分页拉取指定部件在某个语言下的全部翻译单元；优先使用 Weblate 下发的 unitsListURL。
+	ListUnits(ctx context.Context, baseURL, apiToken, projectSlug, componentSlug, langCode, unitsListURL string) ([]WeblateUnit, error)
+	// ListSuggestions 分页拉取站点待处理翻译建议，并按单元 ID 分组返回。
+	ListSuggestions(ctx context.Context, baseURL, apiToken string) (map[int64][]WeblateSuggestion, error)
 	// ListUsers 分页拉取站点用户资料，用于在迁移中可选重建用户账号。
 	ListUsers(ctx context.Context, baseURL, apiToken string) ([]WeblateUser, error)
 }
@@ -174,6 +187,76 @@ func resolveSameOriginNext(baseURL, nextRaw string) (string, bool) {
 		return "", false
 	}
 	return resolved.String(), true
+}
+
+func buildSameOriginPaginatedURL(baseURL, rawURL string, pageSize int) (string, bool) {
+	resolvedStr, ok := resolveSameOriginNext(baseURL, rawURL)
+	if !ok {
+		return "", false
+	}
+	u, err := url.Parse(resolvedStr)
+	if err != nil {
+		return "", false
+	}
+	q := u.Query()
+	if pageSize > 0 && !q.Has("page_size") {
+		q.Set("page_size", strconv.Itoa(pageSize))
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), true
+}
+
+// Weblate 分类下的部件在 API URL 中以 %252F 分隔分类路径与部件标识。
+func encodeWeblateComponentSlug(componentSlug string) string {
+	parts := strings.Split(componentSlug, "/")
+	for i := range parts {
+		parts[i] = url.PathEscape(parts[i])
+	}
+	return strings.Join(parts, "%252F")
+}
+
+func extractComponentPath(translationsURL, componentURL, projectSlug, fallbackSlug string) string {
+	for _, raw := range []string{translationsURL, componentURL} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		parsed, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		escapedPath := parsed.EscapedPath()
+		prefix := "/api/components/" + url.PathEscape(projectSlug) + "/"
+		idx := strings.Index(escapedPath, prefix)
+		if idx < 0 {
+			prefix = "/api/components/" + projectSlug + "/"
+			idx = strings.Index(escapedPath, prefix)
+		}
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimRight(escapedPath[idx+len(prefix):], "/")
+		seg := rest
+		if slashIdx := strings.Index(rest, "/"); slashIdx >= 0 {
+			seg = rest[:slashIdx]
+		}
+		if seg == "" {
+			continue
+		}
+		first, err1 := url.PathUnescape(seg)
+		if err1 != nil {
+			continue
+		}
+		second, err2 := url.PathUnescape(first)
+		if err2 != nil {
+			second = first
+		}
+		second = strings.Trim(second, "/")
+		if second != "" {
+			return second
+		}
+	}
+	return fallbackSlug
 }
 
 func (c *httpWeblateClient) getJSON(ctx context.Context, baseURL, endpoint, apiToken string) ([]byte, http.Header, error) {
@@ -273,8 +356,35 @@ func extractSlugField(v any) string {
 		if s, ok := val["code"].(string); ok && s != "" {
 			return s
 		}
+		if s, ok := val["username"].(string); ok && s != "" {
+			return s
+		}
 	}
 	return ""
+}
+
+func extractNumericID(v any) int64 {
+	switch val := v.(type) {
+	case float64:
+		return int64(val)
+	case int64:
+		return val
+	case int:
+		return int64(val)
+	case json.Number:
+		if n, err := val.Int64(); err == nil {
+			return n
+		}
+	case string:
+		trimmed := strings.TrimRight(strings.TrimSpace(val), "/")
+		if idx := strings.LastIndex(trimmed, "/"); idx >= 0 {
+			trimmed = trimmed[idx+1:]
+		}
+		if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			return n
+		}
+	}
+	return 0
 }
 
 func (c *httpWeblateClient) ListProjects(ctx context.Context, baseURL, apiToken string) ([]WeblateProject, error) {
@@ -338,6 +448,7 @@ func (c *httpWeblateClient) ListComponents(ctx context.Context, baseURL, apiToke
 		for _, item := range page.Results {
 			item.ProjectSlug = extractSlugField(item.Project)
 			item.SourceLanguageCode = extractSlugField(item.SourceLanguageRaw)
+			item.Slug = extractComponentPath(item.TranslationsURL, item.URL, item.ProjectSlug, item.Slug)
 			out = append(out, item)
 		}
 		next, ok := resolveSameOriginNext(cleanURL, page.Next)
@@ -349,12 +460,15 @@ func (c *httpWeblateClient) ListComponents(ctx context.Context, baseURL, apiToke
 	return out, nil
 }
 
-func (c *httpWeblateClient) ListTranslations(ctx context.Context, baseURL, apiToken, projectSlug, componentSlug string) ([]WeblateTranslation, error) {
+func (c *httpWeblateClient) ListTranslations(ctx context.Context, baseURL, apiToken, projectSlug, componentSlug, translationsURL string) ([]WeblateTranslation, error) {
 	cleanURL, err := ValidateBaseURL(baseURL)
 	if err != nil {
 		return nil, err
 	}
-	endpoint := fmt.Sprintf("%s/api/components/%s/%s/translations/?page_size=100", cleanURL, url.PathEscape(projectSlug), url.PathEscape(componentSlug))
+	endpoint, ok := buildSameOriginPaginatedURL(cleanURL, translationsURL, 100)
+	if !ok {
+		endpoint = fmt.Sprintf("%s/api/components/%s/%s/translations/?page_size=100", cleanURL, url.PathEscape(projectSlug), encodeWeblateComponentSlug(componentSlug))
+	}
 	visited := make(map[string]bool)
 	out := make([]WeblateTranslation, 0)
 	for pageNum := 0; endpoint != "" && pageNum < maxPaginationPages; pageNum++ {
@@ -371,6 +485,7 @@ func (c *httpWeblateClient) ListTranslations(ctx context.Context, baseURL, apiTo
 			Results []struct {
 				LanguageCode string `json:"language_code"`
 				Language     any    `json:"language"`
+				UnitsListURL string `json:"units_list_url"`
 				Total        int    `json:"total"`
 			} `json:"results"`
 		}
@@ -378,12 +493,22 @@ func (c *httpWeblateClient) ListTranslations(ctx context.Context, baseURL, apiTo
 			return nil, fmt.Errorf("解析 Weblate 语言列表失败: %w", err)
 		}
 		for _, r := range page.Results {
-			code := strings.TrimSpace(r.LanguageCode)
-			if code == "" {
-				code = extractSlugField(r.Language)
+			// Weblate /api/translations/<proj>/<comp>/<lang>/units/ 按 language.code 路由，而非仓库的 language_code
+			apiCode := strings.TrimSpace(extractSlugField(r.Language))
+			repoCode := strings.TrimSpace(r.LanguageCode)
+			if apiCode == "" {
+				apiCode = repoCode
 			}
-			if code != "" {
-				out = append(out, WeblateTranslation{LanguageCode: code, Total: r.Total})
+			if repoCode == "" {
+				repoCode = apiCode
+			}
+			if apiCode != "" {
+				out = append(out, WeblateTranslation{
+					LanguageCode:     apiCode,
+					RepoLanguageCode: repoCode,
+					UnitsListURL:     strings.TrimSpace(r.UnitsListURL),
+					Total:            r.Total,
+				})
 			}
 		}
 		next, ok := resolveSameOriginNext(cleanURL, page.Next)
@@ -409,12 +534,15 @@ func extractTextField(v any) string {
 	return ""
 }
 
-func (c *httpWeblateClient) ListUnits(ctx context.Context, baseURL, apiToken, projectSlug, componentSlug, langCode string) ([]WeblateUnit, error) {
+func (c *httpWeblateClient) ListUnits(ctx context.Context, baseURL, apiToken, projectSlug, componentSlug, langCode, unitsListURL string) ([]WeblateUnit, error) {
 	cleanURL, err := ValidateBaseURL(baseURL)
 	if err != nil {
 		return nil, err
 	}
-	endpoint := fmt.Sprintf("%s/api/translations/%s/%s/%s/units/?page_size=200", cleanURL, url.PathEscape(projectSlug), url.PathEscape(componentSlug), url.PathEscape(langCode))
+	endpoint, ok := buildSameOriginPaginatedURL(cleanURL, unitsListURL, 200)
+	if !ok {
+		endpoint = fmt.Sprintf("%s/api/translations/%s/%s/%s/units/?page_size=200", cleanURL, url.PathEscape(projectSlug), encodeWeblateComponentSlug(componentSlug), url.PathEscape(langCode))
+	}
 	visited := make(map[string]bool)
 	out := make([]WeblateUnit, 0)
 	for pageNum := 0; endpoint != "" && pageNum < maxPaginationPages; pageNum++ {
@@ -429,13 +557,15 @@ func (c *httpWeblateClient) ListUnits(ctx context.Context, baseURL, apiToken, pr
 		var page struct {
 			Next    string `json:"next"`
 			Results []struct {
-				Context     string `json:"context"`
-				Key         string `json:"key"`
-				Source      any    `json:"source"`
-				Target      any    `json:"target"`
-				Approved    bool   `json:"approved"`
-				Translated  bool   `json:"translated"`
-				Suggestions []struct {
+				ID            int64  `json:"id"`
+				Context       string `json:"context"`
+				Key           string `json:"key"`
+				Source        any    `json:"source"`
+				Target        any    `json:"target"`
+				Approved      bool   `json:"approved"`
+				Translated    bool   `json:"translated"`
+				HasSuggestion bool   `json:"has_suggestion"`
+				Suggestions   []struct {
 					User    string `json:"user"`
 					Value   string `json:"value"`
 					Created string `json:"created"`
@@ -464,13 +594,65 @@ func (c *httpWeblateClient) ListUnits(ctx context.Context, baseURL, apiToken, pr
 				}
 			}
 			out = append(out, WeblateUnit{
-				Context:     u.Context,
-				Key:         entryKey,
-				Source:      extractTextField(u.Source),
-				Target:      extractTextField(u.Target),
-				Approved:    u.Approved,
-				Translated:  u.Translated,
-				Suggestions: suggs,
+				ID:            u.ID,
+				Context:       u.Context,
+				Key:           entryKey,
+				Source:        extractTextField(u.Source),
+				Target:        extractTextField(u.Target),
+				Approved:      u.Approved,
+				Translated:    u.Translated,
+				HasSuggestion: u.HasSuggestion,
+				Suggestions:   suggs,
+			})
+		}
+		next, ok := resolveSameOriginNext(cleanURL, page.Next)
+		if !ok {
+			break
+		}
+		endpoint = next
+	}
+	return out, nil
+}
+
+func (c *httpWeblateClient) ListSuggestions(ctx context.Context, baseURL, apiToken string) (map[int64][]WeblateSuggestion, error) {
+	cleanURL, err := ValidateBaseURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := cleanURL + "/api/suggestions/?page_size=500"
+	visited := make(map[string]bool)
+	out := make(map[int64][]WeblateSuggestion)
+	for pageNum := 0; endpoint != "" && pageNum < maxPaginationPages; pageNum++ {
+		if visited[endpoint] {
+			break
+		}
+		visited[endpoint] = true
+		raw, _, err := c.getJSON(ctx, cleanURL, endpoint, apiToken)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Next    string `json:"next"`
+			Results []struct {
+				Unit      any    `json:"unit"`
+				Target    any    `json:"target"`
+				User      any    `json:"user"`
+				Timestamp string `json:"timestamp"`
+			} `json:"results"`
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return nil, fmt.Errorf("解析 Weblate 建议列表失败: %w", err)
+		}
+		for _, s := range page.Results {
+			unitID := extractNumericID(s.Unit)
+			val := extractTextField(s.Target)
+			if unitID <= 0 || strings.TrimSpace(val) == "" {
+				continue
+			}
+			out[unitID] = append(out[unitID], WeblateSuggestion{
+				Author:  strings.TrimSpace(extractSlugField(s.User)),
+				Value:   val,
+				Created: s.Timestamp,
 			})
 		}
 		next, ok := resolveSameOriginNext(cleanURL, page.Next)

@@ -21,14 +21,15 @@ import (
 
 // ComponentPreview 为探针返回给前端展示的单部件预览结构。
 type ComponentPreview struct {
-	Slug          string `json:"slug"`
-	Name          string `json:"name"`
-	RepoURL       string `json:"repoUrl"`
-	Branch        string `json:"branch"`
-	FileMask      string `json:"fileMask"`
-	TemplatePath  string `json:"templatePath"`
-	LanguageCount int    `json:"languageCount"`
-	StringCount   int    `json:"stringCount"`
+	Slug            string `json:"slug"`
+	Name            string `json:"name"`
+	RepoURL         string `json:"repoUrl"`
+	Branch          string `json:"branch"`
+	FileMask        string `json:"fileMask"`
+	TemplatePath    string `json:"templatePath"`
+	LanguageCount   int    `json:"languageCount"`
+	StringCount     int    `json:"stringCount"`
+	TranslationsURL string `json:"-"`
 }
 
 // ProjectPreview 为探针返回给前端展示的项目及其下属部件列表。
@@ -166,15 +167,63 @@ func normalizeLanguageCode(raw string) string {
 		return "pt_br"
 	case "pt", "pt_pt":
 		return "pt_pt"
-	}
-	if language.IsValid(cleaned) {
-		return cleaned
+	case "it", "it_it":
+		return "it_it"
+	case "nl", "nl_nl":
+		return "nl_nl"
+	case "pl", "pl_pl":
+		return "pl_pl"
+	case "tr", "tr_tr":
+		return "tr_tr"
+	case "uk", "uk_ua":
+		return "uk_ua"
+	case "vi", "vi_vn":
+		return "vi_vn"
+	case "th", "th_th":
+		return "th_th"
+	case "id", "id_id":
+		return "id_id"
+	case "ms", "ms_my":
+		return "ms_my"
+	case "ar", "ar_sa":
+		return "ar_sa"
+	case "he", "he_il":
+		return "he_il"
+	case "sv", "sv_se":
+		return "sv_se"
+	case "fi", "fi_fi":
+		return "fi_fi"
+	case "da", "da_dk":
+		return "da_dk"
+	case "nb", "nb_no":
+		return "nb_no"
+	case "cs", "cs_cz":
+		return "cs_cz"
+	case "hu", "hu_hu":
+		return "hu_hu"
+	case "el", "el_gr":
+		return "el_gr"
+	case "bg", "bg_bg":
+		return "bg_bg"
+	case "ro", "ro_ro":
+		return "ro_ro"
 	}
 	return cleaned
 }
 
+func resolveLocalLanguageCode(tr WeblateTranslation) string {
+	// 优先匹配仓库文件名语言码（如 en_us、zh_cn、es_mx），若无或不在内置表中则回退 Weblate 语言编码
+	if code := normalizeLanguageCode(tr.RepoLanguageCode); language.IsValid(code) {
+		return code
+	}
+	if code := normalizeLanguageCode(tr.LanguageCode); language.IsValid(code) {
+		return code
+	}
+	return ""
+}
+
 func normalizeSlug(raw, fallbackPrefix string) string {
-	s := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), "_", "-"))
+	s := strings.ToLower(strings.NewReplacer("_", "-", "/", "-").Replace(strings.TrimSpace(raw)))
 	var b strings.Builder
 	for _, r := range s {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' {
@@ -227,12 +276,16 @@ func (m *Migrator) Probe(ctx context.Context, baseURL, apiToken string) (*ProbeR
 			refLang = code
 		}
 		for _, c := range rawComps {
+			// Weblate 术语表属于 TBX 词库而非模组翻译部件，其单元缺少键名会导致空导入
+			if c.IsGlossary {
+				continue
+			}
 			if refLang == "en_us" {
 				if cRef := normalizeLanguageCode(c.SourceLanguageCode); language.IsValid(cRef) {
 					refLang = cRef
 				}
 			}
-			langs, lErr := m.client.ListTranslations(ctx, baseURL, apiToken, p.Slug, c.Slug)
+			langs, lErr := m.client.ListTranslations(ctx, baseURL, apiToken, p.Slug, c.Slug, c.TranslationsURL)
 			if lErr != nil {
 				log.Printf("[migration] 获取部件 %s/%s 语言统计失败: %v", p.Slug, c.Slug, lErr)
 			}
@@ -247,14 +300,15 @@ func (m *Migrator) Probe(ctx context.Context, baseURL, apiToken string) (*ProbeR
 				branch = "main"
 			}
 			compPreviews = append(compPreviews, ComponentPreview{
-				Slug:          c.Slug,
-				Name:          c.Name,
-				RepoURL:       c.Repo,
-				Branch:        branch,
-				FileMask:      c.FileMask,
-				TemplatePath:  c.Template,
-				LanguageCount: len(langs),
-				StringCount:   strCount,
+				Slug:            c.Slug,
+				Name:            c.Name,
+				RepoURL:         c.Repo,
+				Branch:          branch,
+				FileMask:        c.FileMask,
+				TemplatePath:    c.Template,
+				LanguageCount:   len(langs),
+				StringCount:     strCount,
+				TranslationsURL: c.TranslationsURL,
 			})
 		}
 		previews = append(previews, ProjectPreview{
@@ -555,6 +609,19 @@ func (m *Migrator) runTask(
 		}
 	}
 
+	var suggByUnitID map[int64][]WeblateSuggestion
+	suggFetchFailed := false
+	if opts.IncludeSuggestions {
+		suggs, sErr := m.client.ListSuggestions(ctx, baseURL, token)
+		if sErr != nil {
+			log.Printf("[migration] 任务 %s 拉取 Weblate 建议列表失败，将仅读取单元内联建议: %v", taskID, sErr)
+			suggByUnitID = map[int64][]WeblateSuggestion{}
+			suggFetchFailed = true
+		} else {
+			suggByUnitID = suggs
+		}
+	}
+
 	touchedProjects := make(map[string]bool)
 	for idx := range items {
 		if items[idx].Status != "pending" {
@@ -574,7 +641,7 @@ func (m *Migrator) runTask(
 		}
 
 		strCount, suggCount, skipped, createdProj, createdPart, impErr := m.migrateComponent(
-			ctx, baseURL, token, actor, projMeta, compMeta, opts,
+			ctx, baseURL, token, actor, projMeta, compMeta, opts, suggByUnitID,
 		)
 		if impErr != nil {
 			items[idx].Status = "failed"
@@ -586,7 +653,11 @@ func (m *Migrator) runTask(
 			items[idx].Status = "done"
 			items[idx].ImportedStrings += strCount
 			items[idx].ImportedSuggestions += suggCount
-			items[idx].Message = fmt.Sprintf("导入 %d 条译文，%d 条建议", strCount, suggCount)
+			msg := fmt.Sprintf("导入 %d 条译文，%d 条建议", strCount, suggCount)
+			if suggFetchFailed {
+				msg += "（全局建议拉取失败，仅导入内联建议）"
+			}
+			items[idx].Message = msg
 			if createdProj && !touchedProjects[projMeta.Slug] {
 				touchedProjects[projMeta.Slug] = true
 				record.ImportedProjects++
@@ -690,6 +761,7 @@ func (m *Migrator) migrateComponent(
 	projMeta ProjectPreview,
 	compMeta ComponentPreview,
 	opts taskOptions,
+	suggByUnitID map[int64][]WeblateSuggestion,
 ) (importedStrings, importedSuggestions int, skipped, createdProject, createdPart bool, err error) {
 	projSlug := normalizeSlug(projMeta.Slug, "project")
 	partSlug := normalizeSlug(compMeta.Slug, "part")
@@ -715,7 +787,7 @@ func (m *Migrator) migrateComponent(
 	}
 
 	// 在创建本地项目/部件之前完成全部远程数据拉取，避免网络失败时在本地留下空部件导致重试被 skip 跳过
-	translations, err := m.client.ListTranslations(ctx, baseURL, apiToken, projMeta.Slug, compMeta.Slug)
+	translations, err := m.client.ListTranslations(ctx, baseURL, apiToken, projMeta.Slug, compMeta.Slug, compMeta.TranslationsURL)
 	if err != nil {
 		return 0, 0, false, false, false, err
 	}
@@ -723,11 +795,11 @@ func (m *Migrator) migrateComponent(
 	validLangOrder := make([]string, 0, len(translations))
 	seenLang := make(map[string]bool)
 	for _, tr := range translations {
-		langCode := normalizeLanguageCode(tr.LanguageCode)
-		if !language.IsValid(langCode) {
+		langCode := resolveLocalLanguageCode(tr)
+		if langCode == "" {
 			continue
 		}
-		units, uErr := m.client.ListUnits(ctx, baseURL, apiToken, projMeta.Slug, compMeta.Slug, tr.LanguageCode)
+		units, uErr := m.client.ListUnits(ctx, baseURL, apiToken, projMeta.Slug, compMeta.Slug, tr.LanguageCode, tr.UnitsListURL)
 		if uErr != nil {
 			return 0, 0, false, false, false, uErr
 		}
@@ -749,7 +821,7 @@ func (m *Migrator) migrateComponent(
 		proj = &model.Project{
 			Slug:              projSlug,
 			Name:              projMeta.Name,
-			Namespace:         compMeta.Slug,
+			Namespace:         partSlug,
 			Description:       "Imported from Weblate",
 			FileMask:          compMeta.FileMask,
 			TemplatePath:      compMeta.TemplatePath,
@@ -851,7 +923,15 @@ func (m *Migrator) migrateComponent(
 				}
 				importedStrings++
 			}
-			if opts.IncludeSuggestions && len(u.Suggestions) > 0 {
+			var allSuggs []WeblateSuggestion
+			if len(u.Suggestions) > 0 || (u.ID > 0 && len(suggByUnitID[u.ID]) > 0) {
+				allSuggs = make([]WeblateSuggestion, 0, len(u.Suggestions)+len(suggByUnitID[u.ID]))
+				allSuggs = append(allSuggs, u.Suggestions...)
+				if u.ID > 0 {
+					allSuggs = append(allSuggs, suggByUnitID[u.ID]...)
+				}
+			}
+			if opts.IncludeSuggestions && len(allSuggs) > 0 {
 				existingSuggs, lErr := m.trans.ListSuggestions(ctx, part.ID, langCode, u.Key)
 				if lErr != nil {
 					return 0, 0, false, createdProject, createdPart, lErr
@@ -860,7 +940,7 @@ func (m *Migrator) migrateComponent(
 				for _, es := range existingSuggs {
 					existingSet[es.Username+"\x00"+es.Text] = true
 				}
-				for _, sg := range u.Suggestions {
+				for _, sg := range allSuggs {
 					authorName := sg.Author
 					if authorName == "" {
 						authorName = "weblate"

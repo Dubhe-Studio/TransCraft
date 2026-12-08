@@ -171,6 +171,9 @@ const migrationUsers: AdminUser[] = [
     primaryLanguage: 'zh_cn',
     secondaryLanguages: ['en_us'],
     email: 'mia@weblate.example.com',
+    emailBound: true,
+    hasPassword: false,
+    github: null,
     createdAt: '2026-06-15T10:00:00+08:00',
   },
   {
@@ -182,6 +185,9 @@ const migrationUsers: AdminUser[] = [
     primaryLanguage: 'ja_jp',
     secondaryLanguages: ['en_us', 'zh_cn'],
     email: 'leo@weblate.example.com',
+    emailBound: true,
+    hasPassword: false,
+    github: null,
     createdAt: '2026-07-20T14:20:00+08:00',
   },
 ]
