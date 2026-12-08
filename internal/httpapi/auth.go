@@ -2,11 +2,13 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 
 	"transcraft/internal/auth"
+	"transcraft/internal/store"
 )
 
 func (d *Deps) RegisterConfig(ctx context.Context, c *app.RequestContext) {
@@ -135,9 +137,21 @@ func (d *Deps) GitHubOAuthCallback(ctx context.Context, c *app.RequestContext) {
 		respondError(c, consts.StatusBadRequest, "请求参数格式错误")
 		return
 	}
-	res, err := d.Auth.CompleteGitHubOAuthCallback(ctx, d.requestOrigin(c), body.Code, body.State)
+	var sessionUserID uint64
+	if token := parseBearerToken(c); token != "" {
+		user, err := d.Auth.ResolveSession(ctx, token)
+		if err != nil {
+			if !errors.Is(err, auth.ErrInvalidState) && !errors.Is(err, store.ErrNotFound) {
+				handleDomainError(c, "解析当前登录会话", err)
+				return
+			}
+		} else if user != nil {
+			sessionUserID = user.ID
+		}
+	}
+	res, err := d.Auth.CompleteGitHubOAuthCallback(ctx, d.requestOrigin(c), body.Code, body.State, sessionUserID)
 	if err != nil {
-		handleDomainError(c, "兑换 GitHub Web OAuth 登录", err)
+		handleDomainError(c, "兑换 GitHub Web OAuth 授权", err)
 		return
 	}
 	c.JSON(consts.StatusOK, res)

@@ -55,16 +55,19 @@ func (d *Deps) AdminUsers(ctx context.Context, c *app.RequestContext) {
 		handleDomainError(c, "查询用户列表", err)
 		return
 	}
+	views, err := d.Auth.BuildUserViews(ctx, users)
+	if err != nil {
+		handleDomainError(c, "组装用户绑定信息", err)
+		return
+	}
 	type adminUserView struct {
 		auth.UserView
-		Email     string `json:"email"`
 		CreatedAt string `json:"createdAt"`
 	}
 	out := make([]adminUserView, 0, len(users))
 	for i := range users {
 		out = append(out, adminUserView{
-			UserView:  auth.ToUserView(&users[i]),
-			Email:     users[i].Email,
+			UserView:  views[i],
 			CreatedAt: users[i].CreatedAt.UTC().Format(time.RFC3339),
 		})
 	}

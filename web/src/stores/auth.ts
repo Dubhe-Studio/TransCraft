@@ -19,9 +19,17 @@ export const useAuthStore = defineStore(
     // 管理入口仅管理员与站点所有者可见
     const canManage = computed(() => user.value?.role === 'admin' || user.value?.role === 'owner')
 
+    let meRequestSeq = 0
+
     function applyLogin(result: LoginResult): void {
+      meRequestSeq += 1
       token.value = result.token
       user.value = result.user
+    }
+
+    function setUser(next: UserProfile): void {
+      meRequestSeq += 1
+      user.value = next
     }
 
     async function login(account: string, password: string): Promise<void> {
@@ -33,15 +41,31 @@ export const useAuthStore = defineStore(
       if (!token.value || user.value) {
         return
       }
-      user.value = await authApi.me()
+      const seq = ++meRequestSeq
+      const me = await authApi.me()
+      if (seq === meRequestSeq && token.value) {
+        user.value = me
+      }
+    }
+
+    async function refreshMe(): Promise<void> {
+      if (!token.value) {
+        return
+      }
+      const seq = ++meRequestSeq
+      const me = await authApi.me()
+      if (seq === meRequestSeq && token.value) {
+        user.value = me
+      }
     }
 
     function logout(): void {
+      meRequestSeq += 1
       token.value = ''
       user.value = null
     }
 
-    return { token, user, isLoggedIn, canManage, applyLogin, login, fetchMe, logout }
+    return { token, user, isLoggedIn, canManage, applyLogin, setUser, login, fetchMe, refreshMe, logout }
   },
   {
     persist: {

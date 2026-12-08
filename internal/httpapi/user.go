@@ -13,13 +13,18 @@ import (
 	"transcraft/internal/store"
 )
 
-func (d *Deps) GetMe(_ context.Context, c *app.RequestContext) {
+func (d *Deps) GetMe(ctx context.Context, c *app.RequestContext) {
 	user, ok := currentUser(c)
 	if !ok {
 		respondError(c, consts.StatusUnauthorized, "请先登录")
 		return
 	}
-	c.JSON(consts.StatusOK, auth.ToUserView(user))
+	view, err := d.Auth.BuildUserView(ctx, user)
+	if err != nil {
+		handleDomainError(c, "读取用户信息", err)
+		return
+	}
+	c.JSON(consts.StatusOK, view)
 }
 
 func (d *Deps) UpdateMe(ctx context.Context, c *app.RequestContext) {
@@ -83,7 +88,12 @@ func (d *Deps) UpdateMe(ctx context.Context, c *app.RequestContext) {
 		handleDomainError(c, "更新个人资料", err)
 		return
 	}
-	c.JSON(consts.StatusOK, auth.ToUserView(updated))
+	view, err := d.Auth.BuildUserView(ctx, updated)
+	if err != nil {
+		handleDomainError(c, "读取更新后用户信息", err)
+		return
+	}
+	c.JSON(consts.StatusOK, view)
 }
 
 func (d *Deps) ChangePassword(ctx context.Context, c *app.RequestContext) {
@@ -105,6 +115,117 @@ func (d *Deps) ChangePassword(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	c.Status(consts.StatusNoContent)
+}
+
+func (d *Deps) SendBindEmailCode(ctx context.Context, c *app.RequestContext) {
+	user, ok := currentUser(c)
+	if !ok {
+		respondError(c, consts.StatusUnauthorized, "请先登录")
+		return
+	}
+	var body struct {
+		Email string `json:"email"`
+	}
+	if err := c.BindJSON(&body); err != nil {
+		respondError(c, consts.StatusBadRequest, "请求参数格式错误")
+		return
+	}
+	if err := d.Auth.SendBindEmailCode(ctx, user.ID, body.Email); err != nil {
+		handleDomainError(c, "发送邮箱绑定验证码", err)
+		return
+	}
+	c.Status(consts.StatusNoContent)
+}
+
+func (d *Deps) BindEmail(ctx context.Context, c *app.RequestContext) {
+	user, ok := currentUser(c)
+	if !ok {
+		respondError(c, consts.StatusUnauthorized, "请先登录")
+		return
+	}
+	var body auth.BindEmailInput
+	if err := c.BindJSON(&body); err != nil {
+		respondError(c, consts.StatusBadRequest, "请求参数格式错误")
+		return
+	}
+	view, err := d.Auth.BindEmail(ctx, user.ID, currentToken(c), body)
+	if err != nil {
+		handleDomainError(c, "绑定邮箱", err)
+		return
+	}
+	c.JSON(consts.StatusOK, view)
+}
+
+func (d *Deps) StartBindGitHubDevice(ctx context.Context, c *app.RequestContext) {
+	user, ok := currentUser(c)
+	if !ok {
+		respondError(c, consts.StatusUnauthorized, "请先登录")
+		return
+	}
+	res, err := d.Auth.StartBindGitHubDeviceFlow(ctx, user.ID)
+	if err != nil {
+		handleDomainError(c, "启动 GitHub 设备绑定", err)
+		return
+	}
+	c.JSON(consts.StatusOK, res)
+}
+
+func (d *Deps) PollBindGitHubDevice(ctx context.Context, c *app.RequestContext) {
+	user, ok := currentUser(c)
+	if !ok {
+		respondError(c, consts.StatusUnauthorized, "请先登录")
+		return
+	}
+	var body struct {
+		DeviceCode string `json:"deviceCode"`
+	}
+	if err := c.BindJSON(&body); err != nil {
+		respondError(c, consts.StatusBadRequest, "请求参数格式错误")
+		return
+	}
+	res, err := d.Auth.PollBindGitHubDeviceFlow(ctx, user.ID, body.DeviceCode)
+	if err != nil {
+		handleDomainError(c, "查询 GitHub 设备绑定状态", err)
+		return
+	}
+	c.JSON(consts.StatusOK, res)
+}
+
+func (d *Deps) StartBindGitHubOAuth(ctx context.Context, c *app.RequestContext) {
+	user, ok := currentUser(c)
+	if !ok {
+		respondError(c, consts.StatusUnauthorized, "请先登录")
+		return
+	}
+	var body struct {
+		Redirect string `json:"redirect"`
+	}
+	if len(c.Request.Body()) > 0 {
+		if err := c.BindJSON(&body); err != nil {
+			respondError(c, consts.StatusBadRequest, "请求参数格式错误")
+			return
+		}
+	}
+	res, err := d.Auth.StartBindGitHubOAuthAuthorize(ctx, user.ID, d.requestOrigin(c), body.Redirect)
+	if err != nil {
+		handleDomainError(c, "发起 GitHub OAuth 绑定", err)
+		return
+	}
+	c.JSON(consts.StatusOK, res)
+}
+
+func (d *Deps) UnbindGitHub(ctx context.Context, c *app.RequestContext) {
+	user, ok := currentUser(c)
+	if !ok {
+		respondError(c, consts.StatusUnauthorized, "请先登录")
+		return
+	}
+	view, err := d.Auth.UnbindGitHub(ctx, user.ID)
+	if err != nil {
+		handleDomainError(c, "解绑 GitHub", err)
+		return
+	}
+	c.JSON(consts.StatusOK, view)
 }
 
 func (d *Deps) SearchUsers(ctx context.Context, c *app.RequestContext) {

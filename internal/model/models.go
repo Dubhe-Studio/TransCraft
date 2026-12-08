@@ -72,11 +72,11 @@ type User struct {
 	UpdatedAt          time.Time
 }
 
-// UserIdentity 维护站内用户与外部身份提供商（如 GitHub）的一对多绑定关系。
+// UserIdentity 维护站内用户与外部身份提供商（如 GitHub）的绑定关系；同一用户在同一提供商下仅允许绑定一个外部账号。
 type UserIdentity struct {
 	ID            uint64 `gorm:"primaryKey;autoIncrement"`
-	UserID        uint64 `gorm:"index;not null"`
-	Provider      string `gorm:"size:32;uniqueIndex:idx_provider_external;not null"`
+	UserID        uint64 `gorm:"uniqueIndex:idx_user_provider;not null"`
+	Provider      string `gorm:"size:32;uniqueIndex:idx_provider_external;uniqueIndex:idx_user_provider;not null"`
 	ExternalID    string `gorm:"size:128;uniqueIndex:idx_provider_external;not null"`
 	ExternalLogin string `gorm:"size:128;not null"`
 	CreatedAt     time.Time

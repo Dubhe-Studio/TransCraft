@@ -1,13 +1,28 @@
 export type UserRole = 'admin' | 'owner' | 'user'
 
+export interface GitHubBinding {
+  externalId: string
+  login: string
+}
+
 export interface UserProfile {
   id: number
   username: string
+  email: string
+  emailBound: boolean
+  hasPassword: boolean
+  github: GitHubBinding | null
   displayName: string
   avatarUrl: string
   role: UserRole
   primaryLanguage: string
   secondaryLanguages: string[]
+}
+
+export interface BindEmailInput {
+  email: string
+  emailCode: string
+  password?: string
 }
 
 export interface LoginResult {
@@ -221,7 +236,6 @@ export interface UserOption {
 }
 
 export interface AdminUser extends UserProfile {
-  email: string
   createdAt: string
 }
 
@@ -379,14 +393,22 @@ export interface GitHubDevicePollResult {
   login?: LoginResult
 }
 
+/** 设备授权绑定轮询接口返回，授权完成后附带最新当前用户资料 */
+export interface GitHubDeviceBindPollResult {
+  status: GitHubDevicePollStatus
+  interval?: number
+  user?: UserProfile
+}
+
 /** 发起网页开放授权时返回的 GitHub 跳转地址与一次性防伪 state */
 export interface GitHubOAuthAuthorizeResult {
   authorizeUrl: string
   state: string
 }
 
-/** 完成网页开放授权回调兑换后返回的会话信息与站内回跳路径 */
+/** 完成网页开放授权回调兑换后返回的动作类型、会话信息与站内回跳路径 */
 export interface GitHubOAuthCallbackResult {
+  action: 'login' | 'bind'
   login: LoginResult
   redirectPath: string
 }

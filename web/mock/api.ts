@@ -17,8 +17,11 @@ import {
   completeMockOAuthCallback,
   getGitHubAdminConfig,
   getGitHubPublicConfig,
+  pollMockBindDeviceFlow,
   pollMockDeviceFlow,
   requestOrigin,
+  startMockBindDeviceFlow,
+  startMockBindOAuthAuthorize,
   startMockDeviceFlow,
   startMockOAuthAuthorize,
   updateGitHubAdminConfig,
@@ -58,6 +61,10 @@ import type {
 const demoUser: UserProfile = {
   id: 1,
   username: 'translator',
+  email: 'translator@example.com',
+  emailBound: true,
+  hasPassword: true,
+  github: null,
   displayName: '示例译者',
   avatarUrl: '',
   role: 'admin',
@@ -540,12 +547,20 @@ const siteGroupData: SiteGroup[] = [
 ]
 
 const mockUsers: AdminUser[] = [
-  { ...demoUser, email: 'translator@example.com', createdAt: '2026-08-01T09:00:00+08:00' },
-  { id: 2, username: 'dev-li', displayName: '李开发', avatarUrl: '', role: 'user', primaryLanguage: 'zh_cn', secondaryLanguages: [], email: 'dev-li@example.com', createdAt: '2026-08-12T14:30:00+08:00' },
-  { id: 3, username: 'alice', displayName: 'Alice', avatarUrl: '', role: 'user', primaryLanguage: 'en_us', secondaryLanguages: ['zh_cn'], email: 'alice@example.com', createdAt: '2026-09-02T20:15:00+08:00' },
-  { id: 4, username: 'bob', displayName: 'Bob', avatarUrl: '', role: 'user', primaryLanguage: 'en_us', secondaryLanguages: [], email: 'bob@example.com', createdAt: '2026-09-20T08:45:00+08:00' },
-  { id: 5, username: 'carol', displayName: 'Carol', avatarUrl: '', role: 'user', primaryLanguage: 'ja_jp', secondaryLanguages: ['en_us'], email: 'carol@example.com', createdAt: '2026-10-01T11:00:00+08:00' },
+  { ...demoUser, createdAt: '2026-08-01T09:00:00+08:00' },
+  { id: 2, username: 'dev-li', displayName: '李开发', avatarUrl: '', role: 'user', primaryLanguage: 'zh_cn', secondaryLanguages: [], email: 'dev-li@example.com', emailBound: true, hasPassword: true, github: null, createdAt: '2026-08-12T14:30:00+08:00' },
+  { id: 3, username: 'alice', displayName: 'Alice', avatarUrl: '', role: 'user', primaryLanguage: 'en_us', secondaryLanguages: ['zh_cn'], email: 'alice@example.com', emailBound: true, hasPassword: true, github: null, createdAt: '2026-09-02T20:15:00+08:00' },
+  { id: 4, username: 'bob', displayName: 'Bob', avatarUrl: '', role: 'user', primaryLanguage: 'en_us', secondaryLanguages: [], email: 'bob@example.com', emailBound: true, hasPassword: true, github: null, createdAt: '2026-09-20T08:45:00+08:00' },
+  { id: 5, username: 'carol', displayName: 'Carol', avatarUrl: '', role: 'user', primaryLanguage: 'ja_jp', secondaryLanguages: ['en_us'], email: 'carol@example.com', emailBound: true, hasPassword: true, github: null, createdAt: '2026-10-01T11:00:00+08:00' },
 ]
+
+function syncSessionUser(next: UserProfile): void {
+  sessionUser = next
+  const target = mockUsers.find((u) => u.id === next.id)
+  if (target) {
+    Object.assign(target, next)
+  }
+}
 
 const inviteList: InviteCode[] = [
   { code: 'WELCOME-2026', createdAt: '2026-09-01T10:00:00+08:00', usedBy: '' },
@@ -731,11 +746,22 @@ async function route(
     const body = await readBody(req)
     const code = typeof body.code === 'string' ? body.code : ''
     const state = typeof body.state === 'string' ? body.state : ''
-    const result = completeMockOAuthCallback(code, state, mockUsers, demoToken, (user) => {
-      sessionUser = user
-    })
+    const current = hasToken(req) ? sessionUser : null
+    const result = completeMockOAuthCallback(
+      code,
+      state,
+      mockUsers,
+      demoToken,
+      current,
+      (user) => {
+        sessionUser = user
+      },
+      (user) => {
+        syncSessionUser(user)
+      },
+    )
     if (result.error || !result.data) {
-      sendJson(res, 400, { message: result.error ?? 'GitHub OAuth 授权失败' })
+      sendJson(res, result.status ?? 400, { message: result.error ?? 'GitHub OAuth 授权失败' })
       return
     }
     sendJson(res, 200, result.data)
@@ -774,7 +800,16 @@ async function route(
       }
       foundInvite.usedBy = body.username
     }
-    sessionUser = { ...demoUser, username: body.username, displayName: body.username, role: 'user' }
+    sessionUser = {
+      ...demoUser,
+      username: body.username,
+      email: body.email.trim().toLowerCase(),
+      emailBound: true,
+      hasPassword: true,
+      github: null,
+      displayName: body.username,
+      role: 'user',
+    }
     const result: LoginResult = { token: demoToken, user: sessionUser }
     sendJson(res, 200, result)
     return
@@ -803,25 +838,128 @@ async function route(
       sendJson(res, 400, { message: '资料字段不完整' })
       return
     }
-    sessionUser = {
+    syncSessionUser({
       ...sessionUser,
       displayName: body.displayName,
       avatarUrl: body.avatarUrl,
       primaryLanguage: body.primaryLanguage,
       secondaryLanguages: body.secondaryLanguages as string[],
-    }
+    })
     sendJson(res, 200, sessionUser)
     return
   }
   if (req.method === 'POST' && path === '/api/users/me/password') {
     if (!requireAuth(req, res)) return
     const body = await readBody(req)
-    if (typeof body.oldPassword !== 'string' || !body.oldPassword ||
-        typeof body.newPassword !== 'string' || !body.newPassword) {
+    if (typeof body.newPassword !== 'string' || body.newPassword.length < 6) {
+      sendJson(res, 400, { message: '新密码长度至少为 6 位' })
+      return
+    }
+    if (sessionUser.hasPassword && (typeof body.oldPassword !== 'string' || !body.oldPassword)) {
       sendJson(res, 400, { message: '请填写原密码与新密码' })
       return
     }
+    syncSessionUser({ ...sessionUser, hasPassword: true })
     sendJson(res, 204, undefined)
+    return
+  }
+  if (req.method === 'POST' && path === '/api/users/me/email-code') {
+    if (!requireAuth(req, res)) return
+    const body = await readBody(req)
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+    if (!email || !email.includes('@') || email.endsWith('@users.noreply.github.com') || email.endsWith('@migrated.transcraft.local')) {
+      sendJson(res, 400, { message: '请输入有效的真实邮箱地址' })
+      return
+    }
+    if (mockUsers.some((u) => u.id !== sessionUser.id && u.email.toLowerCase() === email)) {
+      sendJson(res, 409, { message: '该邮箱已被其他账号使用' })
+      return
+    }
+    sendJson(res, 204, undefined)
+    return
+  }
+  if (req.method === 'POST' && path === '/api/users/me/email') {
+    if (!requireAuth(req, res)) return
+    const body = await readBody(req)
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+    const emailCode = typeof body.emailCode === 'string' ? body.emailCode.trim() : ''
+    const password = typeof body.password === 'string' ? body.password : ''
+    if (!email || !email.includes('@') || email.endsWith('@users.noreply.github.com') || email.endsWith('@migrated.transcraft.local')) {
+      sendJson(res, 400, { message: '请输入有效的真实邮箱地址' })
+      return
+    }
+    if (!emailCode) {
+      sendJson(res, 400, { message: '请填写邮箱验证码' })
+      return
+    }
+    if (password && password.length < 6) {
+      sendJson(res, 400, { message: '登录密码长度至少为 6 位' })
+      return
+    }
+    if (mockUsers.some((u) => u.id !== sessionUser.id && u.email.toLowerCase() === email)) {
+      sendJson(res, 409, { message: '该邮箱已被其他账号使用' })
+      return
+    }
+    syncSessionUser({
+      ...sessionUser,
+      email,
+      emailBound: true,
+      hasPassword: sessionUser.hasPassword || Boolean(password),
+    })
+    sendJson(res, 200, sessionUser)
+    return
+  }
+  if (req.method === 'POST' && path === '/api/users/me/github/device/start') {
+    if (!requireAuth(req, res)) return
+    const result = startMockBindDeviceFlow(sessionUser)
+    if (result.error || !result.data) {
+      sendJson(res, result.status ?? 400, { message: result.error ?? '无法启动 GitHub 设备绑定' })
+      return
+    }
+    sendJson(res, 200, result.data)
+    return
+  }
+  if (req.method === 'POST' && path === '/api/users/me/github/device/poll') {
+    if (!requireAuth(req, res)) return
+    const body = await readBody(req)
+    const deviceCode = typeof body.deviceCode === 'string' ? body.deviceCode.trim() : ''
+    if (!deviceCode) {
+      sendJson(res, 400, { message: '缺少设备授权码' })
+      return
+    }
+    const result = pollMockBindDeviceFlow(deviceCode, sessionUser, mockUsers, (user) => {
+      syncSessionUser(user)
+    })
+    if (result.error || !result.data) {
+      sendJson(res, result.status ?? 400, { message: result.error ?? '查询 GitHub 绑定状态失败' })
+      return
+    }
+    sendJson(res, 200, result.data)
+    return
+  }
+  if (req.method === 'POST' && path === '/api/users/me/github/oauth/authorize') {
+    if (!requireAuth(req, res)) return
+    const body = await readBody(req)
+    const result = startMockBindOAuthAuthorize(requestOrigin(req), sessionUser, body.redirect)
+    if (result.error || !result.data) {
+      sendJson(res, result.status ?? 400, { message: result.error ?? '无法发起 GitHub OAuth 绑定' })
+      return
+    }
+    sendJson(res, 200, result.data)
+    return
+  }
+  if (req.method === 'DELETE' && path === '/api/users/me/github') {
+    if (!requireAuth(req, res)) return
+    if (!sessionUser.github) {
+      sendJson(res, 400, { message: '当前账号尚未绑定 GitHub' })
+      return
+    }
+    if (!sessionUser.emailBound || !sessionUser.hasPassword) {
+      sendJson(res, 400, { message: '请先绑定邮箱并设置登录密码后再解绑 GitHub，避免账号无法登录' })
+      return
+    }
+    syncSessionUser({ ...sessionUser, github: null })
+    sendJson(res, 200, sessionUser)
     return
   }
 

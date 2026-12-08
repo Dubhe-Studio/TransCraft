@@ -5,6 +5,7 @@ import type {
   GitHubAuthAdminConfig,
   GitHubAuthMode,
   GitHubAuthUpdateInput,
+  GitHubDeviceBindPollResult,
   GitHubDevicePollResult,
   GitHubDeviceStart,
   GitHubOAuthAuthorizeResult,
@@ -23,6 +24,8 @@ interface DeviceSession {
 }
 
 interface OAuthStateRecord {
+  purpose: 'login' | 'bind'
+  userId?: number
   redirectPath: string
   createdAt: number
 }
@@ -82,10 +85,29 @@ export function updateGitHubAdminConfig(
   return { config: getGitHubAdminConfig(origin) }
 }
 
+function toUserProfile(account: AdminUser): UserProfile {
+  return {
+    id: account.id,
+    username: account.username,
+    email: account.email,
+    emailBound: account.emailBound,
+    hasPassword: account.hasPassword,
+    github: account.github,
+    displayName: account.displayName,
+    avatarUrl: account.avatarUrl,
+    role: account.role,
+    primaryLanguage: account.primaryLanguage,
+    secondaryLanguages: account.secondaryLanguages,
+  }
+}
+
 function provisionGitHubLogin(mockUsers: AdminUser[], demoToken: string): LoginResult {
-  const existing = mockUsers.find((u) => u.username === 'octocat')
+  const existing = mockUsers.find((u) => u.github?.externalId === '4242' || u.username === 'octocat')
   let account: AdminUser
   if (existing) {
+    if (!existing.github) {
+      existing.github = { externalId: '4242', login: 'octocat' }
+    }
     account = existing
   } else {
     const nextId = Math.max(0, ...mockUsers.map((u) => u.id)) + 1
@@ -94,7 +116,10 @@ function provisionGitHubLogin(mockUsers: AdminUser[], demoToken: string): LoginR
       username: 'octocat',
       displayName: 'GitHub Octocat',
       avatarUrl: '',
-      email: 'octocat@users.noreply.github.com',
+      email: '4242+octocat@users.noreply.github.com',
+      emailBound: false,
+      hasPassword: false,
+      github: { externalId: '4242', login: 'octocat' },
       role: 'user',
       primaryLanguage: 'zh_cn',
       secondaryLanguages: ['en_us'],
@@ -102,16 +127,23 @@ function provisionGitHubLogin(mockUsers: AdminUser[], demoToken: string): LoginR
     }
     mockUsers.push(account)
   }
-  const user: UserProfile = {
-    id: account.id,
-    username: account.username,
-    displayName: account.displayName,
-    avatarUrl: account.avatarUrl,
-    role: account.role,
-    primaryLanguage: account.primaryLanguage,
-    secondaryLanguages: account.secondaryLanguages,
+  return { token: demoToken, user: toUserProfile(account) }
+}
+
+function issueDeviceSession(): GitHubDeviceStart {
+  const deviceCode = `mock-dev-${crypto.randomBytes(6).toString('hex')}`
+  const part1 = crypto.randomBytes(2).toString('hex').toUpperCase()
+  const part2 = crypto.randomBytes(2).toString('hex').toUpperCase()
+  const userCode = `${part1}-${part2}`
+  deviceSessions.set(deviceCode, { polls: 0, createdAt: Date.now() })
+  return {
+    deviceCode,
+    userCode,
+    verificationUri: 'https://github.com/login/device',
+    expiresIn: 900,
+    // 模拟接口使用 1 秒轮询间隔，兼顾真实轮询状态变化与界面体验
+    interval: 1,
   }
-  return { token: demoToken, user }
 }
 
 export function startMockDeviceFlow(): { data?: GitHubDeviceStart; error?: string } {
@@ -121,21 +153,24 @@ export function startMockDeviceFlow(): { data?: GitHubDeviceStart; error?: strin
   if (currentMode() !== 'device_flow') {
     return { error: '当前已配置 Client Secret，请使用 Web OAuth 登录流程' }
   }
-  const deviceCode = `mock-dev-${crypto.randomBytes(6).toString('hex')}`
-  const part1 = crypto.randomBytes(2).toString('hex').toUpperCase()
-  const part2 = crypto.randomBytes(2).toString('hex').toUpperCase()
-  const userCode = `${part1}-${part2}`
-  deviceSessions.set(deviceCode, { polls: 0, createdAt: Date.now() })
-  return {
-    data: {
-      deviceCode,
-      userCode,
-      verificationUri: 'https://github.com/login/device',
-      expiresIn: 900,
-      // 模拟接口使用 1 秒轮询间隔，兼顾真实轮询状态变化与界面体验
-      interval: 1,
-    },
+  return { data: issueDeviceSession() }
+}
+
+export function startMockBindDeviceFlow(currentUser: UserProfile): {
+  data?: GitHubDeviceStart
+  status?: number
+  error?: string
+} {
+  if (!enabled || !clientId.trim()) {
+    return { status: 400, error: '站点尚未启用 GitHub 登录' }
   }
+  if (currentMode() !== 'device_flow') {
+    return { status: 400, error: '当前已配置 Client Secret，请使用 Web OAuth 完成绑定' }
+  }
+  if (currentUser.github) {
+    return { status: 409, error: '当前账号已绑定 GitHub 账号，如需更换请先解除绑定' }
+  }
+  return { data: issueDeviceSession() }
 }
 
 export function pollMockDeviceFlow(
@@ -162,6 +197,37 @@ export function pollMockDeviceFlow(
   return { status: 'authorized', login }
 }
 
+export function pollMockBindDeviceFlow(
+  deviceCode: string,
+  currentUser: UserProfile,
+  mockUsers: AdminUser[],
+  onBind: (user: UserProfile) => void,
+): { data?: GitHubDeviceBindPollResult; status?: number; error?: string } {
+  const session = deviceSessions.get(deviceCode)
+  if (!session) {
+    return { data: { status: 'expired' } }
+  }
+  if (Date.now() - session.createdAt > 900_000) {
+    deviceSessions.delete(deviceCode)
+    return { data: { status: 'expired' } }
+  }
+  session.polls += 1
+  if (session.polls < 2) {
+    return { data: { status: 'pending', interval: 1 } }
+  }
+  deviceSessions.delete(deviceCode)
+  const conflict = mockUsers.find((u) => u.id !== currentUser.id && u.github?.externalId === '4242')
+  if (conflict) {
+    return { status: 409, error: '该 GitHub 账号已绑定到其他站内账号' }
+  }
+  const updated: UserProfile = {
+    ...currentUser,
+    github: { externalId: '4242', login: 'octocat' },
+  }
+  onBind(updated)
+  return { data: { status: 'authorized', user: updated } }
+}
+
 export function startMockOAuthAuthorize(
   origin: string,
   redirect: unknown,
@@ -174,7 +240,28 @@ export function startMockOAuthAuthorize(
   }
   const state = `mock-state-${crypto.randomBytes(8).toString('hex')}`
   const redirectPath = safeRedirectPath(redirect)
-  oauthStates.set(state, { redirectPath, createdAt: Date.now() })
+  oauthStates.set(state, { purpose: 'login', redirectPath, createdAt: Date.now() })
+  const authorizeUrl = `${origin}/auth/github/callback?code=mock-oauth-code&state=${encodeURIComponent(state)}`
+  return { data: { authorizeUrl, state } }
+}
+
+export function startMockBindOAuthAuthorize(
+  origin: string,
+  currentUser: UserProfile,
+  redirect: unknown,
+): { data?: GitHubOAuthAuthorizeResult; status?: number; error?: string } {
+  if (!enabled || !clientId.trim()) {
+    return { status: 400, error: '站点尚未启用 GitHub 登录' }
+  }
+  if (currentMode() !== 'oauth') {
+    return { status: 400, error: '当前未配置 Client Secret，请使用 Device Flow' }
+  }
+  if (currentUser.github) {
+    return { status: 409, error: '当前账号已绑定 GitHub 账号，如需更换请先解除绑定' }
+  }
+  const state = `mock-bind-${crypto.randomBytes(8).toString('hex')}`
+  const redirectPath = safeRedirectPath(typeof redirect === 'string' && redirect ? redirect : '/settings')
+  oauthStates.set(state, { purpose: 'bind', userId: currentUser.id, redirectPath, createdAt: Date.now() })
   const authorizeUrl = `${origin}/auth/github/callback?code=mock-oauth-code&state=${encodeURIComponent(state)}`
   return { data: { authorizeUrl, state } }
 }
@@ -184,25 +271,51 @@ export function completeMockOAuthCallback(
   state: string,
   mockUsers: AdminUser[],
   demoToken: string,
+  sessionUser: UserProfile | null,
   onLogin: (user: UserProfile) => void,
-): { data?: GitHubOAuthCallbackResult; error?: string } {
+  onBind: (user: UserProfile) => void,
+): { data?: GitHubOAuthCallbackResult; status?: number; error?: string } {
   if (!enabled || currentMode() !== 'oauth') {
-    return { error: '站点尚未启用 GitHub OAuth 登录' }
+    return { status: 400, error: '站点尚未启用 GitHub OAuth 登录' }
   }
   if (!code.trim() || !state.trim()) {
-    return { error: '缺少授权码或状态参数，请重新发起登录' }
+    return { status: 400, error: '缺少授权码或状态参数，请重新发起授权' }
   }
   const record = oauthStates.get(state)
   if (!record || Date.now() - record.createdAt > 600_000) {
     oauthStates.delete(state)
-    return { error: '登录状态无效或已过期，请返回登录页重试' }
+    return { status: 400, error: '授权状态无效或已过期，请返回重试' }
   }
   // state 一次性消费，防止回调页面刷新时重复兑换
   oauthStates.delete(state)
+
+  if (record.purpose === 'bind') {
+    if (!sessionUser || sessionUser.id !== record.userId) {
+      return { status: 403, error: '当前登录账号与发起绑定的账号不一致，请返回设置页重试' }
+    }
+    const conflict = mockUsers.find((u) => u.id !== sessionUser.id && u.github?.externalId === '4242')
+    if (conflict) {
+      return { status: 409, error: '该 GitHub 账号已绑定到其他站内账号' }
+    }
+    const updated: UserProfile = {
+      ...sessionUser,
+      github: { externalId: '4242', login: 'octocat' },
+    }
+    onBind(updated)
+    return {
+      data: {
+        action: 'bind',
+        login: { token: '', user: updated },
+        redirectPath: record.redirectPath,
+      },
+    }
+  }
+
   const login = provisionGitHubLogin(mockUsers, demoToken)
   onLogin(login.user)
   return {
     data: {
+      action: 'login',
       login,
       redirectPath: record.redirectPath,
     },

@@ -71,6 +71,12 @@ func NewServer(address string, deps *Deps) *server.Hertz {
 			authed.GET("/users/me", deps.GetMe)
 			authed.PUT("/users/me", deps.UpdateMe)
 			authed.POST("/users/me/password", deps.ChangePassword)
+			authed.POST("/users/me/email-code", deps.SendBindEmailCode)
+			authed.POST("/users/me/email", deps.BindEmail)
+			authed.POST("/users/me/github/device/start", deps.StartBindGitHubDevice)
+			authed.POST("/users/me/github/device/poll", deps.PollBindGitHubDevice)
+			authed.POST("/users/me/github/oauth/authorize", deps.StartBindGitHubOAuth)
+			authed.DELETE("/users/me/github", deps.UnbindGitHub)
 			authed.GET("/users", deps.SearchUsers)
 			authed.GET("/users/:username", deps.PublicProfile)
 		}

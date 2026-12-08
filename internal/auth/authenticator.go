@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"net/mail"
 	"net/url"
@@ -40,15 +41,25 @@ func (e *InputError) Error() string {
 	return e.Message
 }
 
+// GitHubBindingView 描述当前账号已绑定的 GitHub 外部身份摘要。
+type GitHubBindingView struct {
+	ExternalID string `json:"externalId"`
+	Login      string `json:"login"`
+}
+
 // UserView 为返回给前端的当前登录用户摘要结构，字段名与前端 TypeScript 契约一致。
 type UserView struct {
-	ID                 uint64   `json:"id"`
-	Username           string   `json:"username"`
-	DisplayName        string   `json:"displayName"`
-	AvatarURL          string   `json:"avatarUrl"`
-	Role               string   `json:"role"`
-	PrimaryLanguage    string   `json:"primaryLanguage"`
-	SecondaryLanguages []string `json:"secondaryLanguages"`
+	ID                 uint64             `json:"id"`
+	Username           string             `json:"username"`
+	Email              string             `json:"email"`
+	EmailBound         bool               `json:"emailBound"`
+	HasPassword        bool               `json:"hasPassword"`
+	GitHub             *GitHubBindingView `json:"github"`
+	DisplayName        string             `json:"displayName"`
+	AvatarURL          string             `json:"avatarUrl"`
+	Role               string             `json:"role"`
+	PrimaryLanguage    string             `json:"primaryLanguage"`
+	SecondaryLanguages []string           `json:"secondaryLanguages"`
 }
 
 // LoginResult 为登录、注册与 GitHub 登录成功后统一返回的会话凭证和用户信息。
@@ -64,6 +75,13 @@ type RegisterInput struct {
 	Password   string `json:"password"`
 	EmailCode  string `json:"emailCode"`
 	InviteCode string `json:"inviteCode"`
+}
+
+// BindEmailInput 封装已登录用户绑定或更换邮箱时所需的校验参数与可选初始登录密码。
+type BindEmailInput struct {
+	Email     string `json:"email"`
+	EmailCode string `json:"emailCode"`
+	Password  string `json:"password"`
 }
 
 // GitHubPublicConfig 公开暴露给登录与注册页面的 GitHub 登录可用状态和认证模式。
@@ -107,14 +125,22 @@ type GitHubDevicePollResult struct {
 	Login    *LoginResult `json:"login,omitempty"`
 }
 
+// GitHubDeviceBindPollResult 返回设备授权绑定流程的单次轮询结果，成功时附带更新后的当前用户视图。
+type GitHubDeviceBindPollResult struct {
+	Status   string    `json:"status"`
+	Interval int       `json:"interval,omitempty"`
+	User     *UserView `json:"user,omitempty"`
+}
+
 // GitHubOAuthAuthorizeResult 返回网页开放授权跳转地址与防伪 state。
 type GitHubOAuthAuthorizeResult struct {
 	AuthorizeURL string `json:"authorizeUrl"`
 	State        string `json:"state"`
 }
 
-// GitHubOAuthCallbackResult 返回网页开放授权兑换后的站内登录会话与安全回跳路径。
+// GitHubOAuthCallbackResult 返回网页开放授权兑换后的动作类型（login/bind）、会话或用户视图与安全回跳路径。
 type GitHubOAuthCallbackResult struct {
+	Action       string      `json:"action"`
 	Login        LoginResult `json:"login"`
 	RedirectPath string      `json:"redirectPath"`
 }
@@ -160,6 +186,16 @@ func NewAuthenticator(
 	}
 }
 
+// IsPlaceholderEmail 判断邮箱是否为第三方登录或迁移生成的占位地址（尚未绑定真实可用邮箱）。
+func IsPlaceholderEmail(email string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(email))
+	if trimmed == "" {
+		return true
+	}
+	return strings.HasSuffix(trimmed, "@users.noreply.github.com") ||
+		strings.HasSuffix(trimmed, "@migrated.transcraft.local")
+}
+
 // ToUserView 将数据库用户实体转换为响应视图并兜底非空切片字段。
 func ToUserView(user *model.User) UserView {
 	secondary := []string(user.SecondaryLanguages)
@@ -169,12 +205,57 @@ func ToUserView(user *model.User) UserView {
 	return UserView{
 		ID:                 user.ID,
 		Username:           user.Username,
+		Email:              user.Email,
+		EmailBound:         !IsPlaceholderEmail(user.Email),
+		HasPassword:        user.PasswordHash != "",
+		GitHub:             nil,
 		DisplayName:        user.DisplayName,
 		AvatarURL:          user.AvatarURL,
 		Role:               user.Role,
 		PrimaryLanguage:    user.PrimaryLanguage,
 		SecondaryLanguages: secondary,
 	}
+}
+
+// BuildUserView 组装包含外部身份绑定状态的完整当前用户视图。
+func (a *Authenticator) BuildUserView(ctx context.Context, user *model.User) (UserView, error) {
+	view := ToUserView(user)
+	ident, err := a.users.FindIdentityByUser(ctx, user.ID, "github")
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return view, nil
+		}
+		return UserView{}, err
+	}
+	view.GitHub = &GitHubBindingView{
+		ExternalID: ident.ExternalID,
+		Login:      ident.ExternalLogin,
+	}
+	return view, nil
+}
+
+// BuildUserViews 批量组装用户视图并附带 GitHub 绑定状态，避免管理列表产生 N+1 查询。
+func (a *Authenticator) BuildUserViews(ctx context.Context, users []model.User) ([]UserView, error) {
+	idents, err := a.users.ListIdentitiesByProvider(ctx, "github")
+	if err != nil {
+		return nil, err
+	}
+	byUser := make(map[uint64]*GitHubBindingView, len(idents))
+	for i := range idents {
+		byUser[idents[i].UserID] = &GitHubBindingView{
+			ExternalID: idents[i].ExternalID,
+			Login:      idents[i].ExternalLogin,
+		}
+	}
+	views := make([]UserView, 0, len(users))
+	for i := range users {
+		view := ToUserView(&users[i])
+		if gh, ok := byUser[users[i].ID]; ok {
+			view.GitHub = gh
+		}
+		views = append(views, view)
+	}
+	return views, nil
 }
 
 // SafeRedirectPath 过滤登录成功后的回跳路径，仅放行站内相对路径并防御 //、/\ 与控制字符绕过。
@@ -315,9 +396,13 @@ func (a *Authenticator) Register(ctx context.Context, input RegisterInput) (*Log
 	if err != nil {
 		return nil, err
 	}
+	view, err := a.BuildUserView(ctx, user)
+	if err != nil {
+		return nil, err
+	}
 	return &LoginResult{
 		Token: token,
-		User:  ToUserView(user),
+		User:  view,
 	}, nil
 }
 
@@ -344,10 +429,115 @@ func (a *Authenticator) Login(ctx context.Context, account, password string) (*L
 	if err != nil {
 		return nil, err
 	}
+	view, err := a.BuildUserView(ctx, user)
+	if err != nil {
+		return nil, err
+	}
 	return &LoginResult{
 		Token: token,
-		User:  ToUserView(user),
+		User:  view,
 	}, nil
+}
+
+func bindEmailCodeKey(userID uint64, email string) string {
+	return fmt.Sprintf("bind:%d:%s", userID, email)
+}
+
+// SendBindEmailCode 向待绑定的真实邮箱发送一次性验证码，并将状态绑定到当前用户 ID。
+func (a *Authenticator) SendBindEmailCode(ctx context.Context, userID uint64, rawEmail string) error {
+	email, err := validateEmailAddress(rawEmail)
+	if err != nil {
+		return err
+	}
+	if IsPlaceholderEmail(email) {
+		return &InputError{Status: 400, Message: "不能绑定系统占位邮箱地址"}
+	}
+	existing, err := a.users.FindByEmail(ctx, email)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if existing != nil && existing.ID != userID {
+		return &InputError{Status: 409, Message: "该邮箱已被其他账号使用"}
+	}
+	code, err := generateSixDigitCode()
+	if err != nil {
+		return err
+	}
+	if err := a.sessions.SaveEmailCode(ctx, bindEmailCodeKey(userID, email), code, emailCodeTTL); err != nil {
+		return fmt.Errorf("保存邮箱绑定验证码失败: %w", err)
+	}
+	if err := a.sender.SendEmailCode(ctx, email, code); err != nil {
+		return fmt.Errorf("发送邮箱绑定验证码失败: %w", err)
+	}
+	return nil
+}
+
+// BindEmail 校验邮箱验证码后更新当前用户邮箱，并按需设置初始登录密码。
+func (a *Authenticator) BindEmail(ctx context.Context, userID uint64, currentToken string, input BindEmailInput) (*UserView, error) {
+	email, err := validateEmailAddress(input.Email)
+	if err != nil {
+		return nil, err
+	}
+	if IsPlaceholderEmail(email) {
+		return nil, &InputError{Status: 400, Message: "不能绑定系统占位邮箱地址"}
+	}
+	if strings.TrimSpace(input.EmailCode) == "" {
+		return nil, &InputError{Status: 400, Message: "请填写邮箱验证码"}
+	}
+
+	var passwordHash string
+	if input.Password != "" {
+		if len(input.Password) < 6 {
+			return nil, &InputError{Status: 400, Message: "登录密码长度至少为 6 位"}
+		}
+		existing, err := a.users.FindByID(ctx, userID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, &InputError{Status: 404, Message: "用户不存在"}
+			}
+			return nil, err
+		}
+		if existing.PasswordHash != "" {
+			return nil, &InputError{Status: 400, Message: "当前账号已设置密码，请前往安全设置使用原密码修改"}
+		}
+		hash, err := HashPassword(input.Password)
+		if err != nil {
+			return nil, err
+		}
+		passwordHash = hash
+	}
+
+	ok, err := a.sessions.VerifyAndConsumeEmailCode(ctx, bindEmailCodeKey(userID, email), input.EmailCode)
+	if err != nil {
+		return nil, fmt.Errorf("校验邮箱绑定验证码失败: %w", err)
+	}
+	if !ok {
+		return nil, &InputError{Status: 400, Message: "邮箱验证码无效或已过期"}
+	}
+
+	updated, err := a.users.UpdateEmailAndPassword(ctx, userID, email, passwordHash)
+	if err != nil {
+		if errors.Is(err, store.ErrPasswordAlreadySet) {
+			return nil, &InputError{Status: 400, Message: "当前账号已设置密码，请前往安全设置使用原密码修改"}
+		}
+		if errors.Is(err, store.ErrConflict) {
+			return nil, &InputError{Status: 409, Message: "该邮箱已被其他账号使用"}
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, &InputError{Status: 404, Message: "用户不存在"}
+		}
+		return nil, err
+	}
+	if passwordHash != "" {
+		if err := a.sessions.DeleteUserSessions(ctx, userID, currentToken); err != nil {
+			return nil, err
+		}
+	}
+	view, err := a.BuildUserView(ctx, updated)
+	if err != nil {
+		return nil, err
+	}
+	return &view, nil
 }
 
 // ResolveSession 根据 Bearer 令牌读取当前有效用户信息。
@@ -567,21 +757,136 @@ func (a *Authenticator) PollGitHubDeviceFlow(ctx context.Context, deviceCode str
 	}
 }
 
-// StartGitHubOAuthAuthorize 签发一次性 state 并构造跳转 GitHub 网页授权的地址。
-func (a *Authenticator) StartGitHubOAuthAuthorize(ctx context.Context, origin, rawRedirect string) (*GitHubOAuthAuthorizeResult, error) {
+type oauthStatePayload struct {
+	Purpose      string `json:"purpose"`
+	UserID       uint64 `json:"userId,omitempty"`
+	RedirectPath string `json:"redirectPath"`
+}
+
+func encodeOAuthStatePayload(payload oauthStatePayload) (string, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func decodeOAuthStatePayload(raw string) (oauthStatePayload, error) {
+	var payload oauthStatePayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		log.Printf("[auth] 解析 GitHub OAuth 状态载荷失败: %v", err)
+		return oauthStatePayload{}, err
+	}
+	if payload.Purpose != "login" && payload.Purpose != "bind" {
+		err := fmt.Errorf("不支持的 OAuth 授权用途: %q", payload.Purpose)
+		log.Printf("[auth] %v", err)
+		return oauthStatePayload{}, err
+	}
+	return payload, nil
+}
+
+// StartBindGitHubDeviceFlow 为已登录用户申请绑定用的 GitHub 设备流核验码。
+func (a *Authenticator) StartBindGitHubDeviceFlow(ctx context.Context, userID uint64) (*GitHubDeviceStart, error) {
+	cfg, err := a.loadStoredGitHubConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.Enabled {
+		return nil, &InputError{Status: 400, Message: "站点尚未启用 GitHub 登录"}
+	}
+	if gitHubMode(cfg) != "device_flow" {
+		return nil, &InputError{Status: 400, Message: "当前已配置 Client Secret，请使用 Web OAuth 完成绑定"}
+	}
+	ident, err := a.users.FindIdentityByUser(ctx, userID, "github")
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if ident != nil {
+		return nil, &InputError{Status: 409, Message: "当前账号已绑定 GitHub 账号，如需更换请先解除绑定"}
+	}
+	resp, err := a.github.RequestDeviceCode(ctx, cfg.ClientID)
+	if err != nil {
+		return nil, err
+	}
+	return &GitHubDeviceStart{
+		DeviceCode:      resp.DeviceCode,
+		UserCode:        resp.UserCode,
+		VerificationURI: resp.VerificationURI,
+		ExpiresIn:       resp.ExpiresIn,
+		Interval:        resp.Interval,
+	}, nil
+}
+
+// PollBindGitHubDeviceFlow 轮询设备授权结果，并在确认后将 GitHub 身份绑定到当前登录账号。
+func (a *Authenticator) PollBindGitHubDeviceFlow(ctx context.Context, userID uint64, deviceCode string) (*GitHubDeviceBindPollResult, error) {
+	code := strings.TrimSpace(deviceCode)
+	if code == "" {
+		return nil, &InputError{Status: 400, Message: "缺少设备授权码"}
+	}
+	cfg, err := a.loadStoredGitHubConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.Enabled || gitHubMode(cfg) != "device_flow" {
+		return nil, &InputError{Status: 400, Message: "当前未启用 GitHub 设备授权"}
+	}
+
+	tok, err := a.github.PollDeviceToken(ctx, cfg.ClientID, code)
+	if err != nil {
+		return nil, err
+	}
+	switch tok.Error {
+	case "":
+		if tok.AccessToken == "" {
+			return nil, &InputError{Status: 400, Message: "GitHub 未返回有效访问令牌"}
+		}
+		ghUser, err := a.github.FetchUser(ctx, tok.AccessToken)
+		if err != nil {
+			return nil, err
+		}
+		view, err := a.bindGitHubUser(ctx, userID, ghUser)
+		if err != nil {
+			return nil, err
+		}
+		return &GitHubDeviceBindPollResult{
+			Status: "authorized",
+			User:   view,
+		}, nil
+	case "authorization_pending":
+		return &GitHubDeviceBindPollResult{Status: "pending", Interval: tok.Interval}, nil
+	case "slow_down":
+		return &GitHubDeviceBindPollResult{Status: "slow_down", Interval: tok.Interval}, nil
+	case "expired_token":
+		return &GitHubDeviceBindPollResult{Status: "expired"}, nil
+	case "access_denied":
+		return &GitHubDeviceBindPollResult{Status: "denied"}, nil
+	default:
+		msg := tok.ErrorDescription
+		if msg == "" {
+			msg = tok.Error
+		}
+		return nil, &InputError{Status: 400, Message: "GitHub 授权失败: " + msg}
+	}
+}
+
+func (a *Authenticator) startGitHubOAuth(ctx context.Context, origin string, payload oauthStatePayload) (*GitHubOAuthAuthorizeResult, error) {
 	cfg, err := a.loadStoredGitHubConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if !cfg.Enabled || gitHubMode(cfg) != "oauth" {
-		return nil, &InputError{Status: 400, Message: "当前未配置 Client Secret，无法使用 Web OAuth 登录"}
+		return nil, &InputError{Status: 400, Message: "当前未配置 Client Secret，无法使用 Web OAuth"}
 	}
 	state, err := randomHexToken(16)
 	if err != nil {
 		return nil, err
 	}
-	redirectPath := SafeRedirectPath(rawRedirect)
-	if err := a.sessions.SaveOAuthState(ctx, state, redirectPath, oauthStateTTL); err != nil {
+	payload.RedirectPath = SafeRedirectPath(payload.RedirectPath)
+	encoded, err := encodeOAuthStatePayload(payload)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.sessions.SaveOAuthState(ctx, state, encoded, oauthStateTTL); err != nil {
 		return nil, err
 	}
 
@@ -597,12 +902,39 @@ func (a *Authenticator) StartGitHubOAuthAuthorize(ctx context.Context, origin, r
 	}, nil
 }
 
-// CompleteGitHubOAuthCallback 校验一次性 state，使用解密后的 Secret 换取令牌并完成站内登录。
-func (a *Authenticator) CompleteGitHubOAuthCallback(ctx context.Context, origin, code, state string) (*GitHubOAuthCallbackResult, error) {
+// StartGitHubOAuthAuthorize 签发一次性 state 并构造跳转 GitHub 网页授权的地址。
+func (a *Authenticator) StartGitHubOAuthAuthorize(ctx context.Context, origin, rawRedirect string) (*GitHubOAuthAuthorizeResult, error) {
+	return a.startGitHubOAuth(ctx, origin, oauthStatePayload{
+		Purpose:      "login",
+		RedirectPath: rawRedirect,
+	})
+}
+
+// StartBindGitHubOAuthAuthorize 为当前登录用户签发绑定专用 state 并返回 GitHub 授权地址。
+func (a *Authenticator) StartBindGitHubOAuthAuthorize(ctx context.Context, userID uint64, origin, rawRedirect string) (*GitHubOAuthAuthorizeResult, error) {
+	ident, err := a.users.FindIdentityByUser(ctx, userID, "github")
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if ident != nil {
+		return nil, &InputError{Status: 409, Message: "当前账号已绑定 GitHub 账号，如需更换请先解除绑定"}
+	}
+	if strings.TrimSpace(rawRedirect) == "" {
+		rawRedirect = "/settings"
+	}
+	return a.startGitHubOAuth(ctx, origin, oauthStatePayload{
+		Purpose:      "bind",
+		UserID:       userID,
+		RedirectPath: rawRedirect,
+	})
+}
+
+// CompleteGitHubOAuthCallback 校验一次性 state，使用解密后的 Secret 换取令牌并完成登录或账号绑定。
+func (a *Authenticator) CompleteGitHubOAuthCallback(ctx context.Context, origin, code, state string, sessionUserID uint64) (*GitHubOAuthCallbackResult, error) {
 	trimmedCode := strings.TrimSpace(code)
 	trimmedState := strings.TrimSpace(state)
 	if trimmedCode == "" || trimmedState == "" {
-		return nil, &InputError{Status: 400, Message: "缺少授权码或状态参数，请重新发起登录"}
+		return nil, &InputError{Status: 400, Message: "缺少授权码或状态参数，请重新发起授权"}
 	}
 	cfg, err := a.loadStoredGitHubConfig(ctx)
 	if err != nil {
@@ -611,9 +943,19 @@ func (a *Authenticator) CompleteGitHubOAuthCallback(ctx context.Context, origin,
 	if !cfg.Enabled || gitHubMode(cfg) != "oauth" {
 		return nil, &InputError{Status: 400, Message: "站点尚未启用 GitHub Web OAuth 登录"}
 	}
-	redirectPath, err := a.sessions.ConsumeOAuthState(ctx, trimmedState)
+	rawPayload, err := a.sessions.ConsumeOAuthState(ctx, trimmedState)
 	if err != nil {
-		return nil, &InputError{Status: 400, Message: "登录状态无效或已过期，请返回登录页重试"}
+		return nil, &InputError{Status: 400, Message: "授权状态无效或已过期，请返回重试"}
+	}
+	payload, err := decodeOAuthStatePayload(rawPayload)
+	if err != nil {
+		return nil, &InputError{Status: 400, Message: "授权状态无效或已过期，请返回重试"}
+	}
+	if payload.Purpose == "bind" {
+		// 校验回调发起方与当前会话属于同一用户，防止 OAuth 绑定跨站请求伪造
+		if sessionUserID == 0 || sessionUserID != payload.UserID {
+			return nil, &InputError{Status: 403, Message: "当前登录账号与发起绑定的账号不一致，请返回设置页重试"}
+		}
 	}
 
 	clientSecret, err := a.cipher.Decrypt(cfg.EncryptedClientSecret)
@@ -640,14 +982,103 @@ func (a *Authenticator) CompleteGitHubOAuthCallback(ctx context.Context, origin,
 	if err != nil {
 		return nil, err
 	}
+
+	if payload.Purpose == "bind" {
+		view, err := a.bindGitHubUser(ctx, payload.UserID, ghUser)
+		if err != nil {
+			return nil, err
+		}
+		return &GitHubOAuthCallbackResult{
+			Action:       "bind",
+			Login:        LoginResult{User: *view},
+			RedirectPath: SafeRedirectPath(payload.RedirectPath),
+		}, nil
+	}
+
 	login, err := a.loginWithGitHubUser(ctx, ghUser)
 	if err != nil {
 		return nil, err
 	}
 	return &GitHubOAuthCallbackResult{
+		Action:       "login",
 		Login:        *login,
-		RedirectPath: SafeRedirectPath(redirectPath),
+		RedirectPath: SafeRedirectPath(payload.RedirectPath),
 	}, nil
+}
+
+func (a *Authenticator) bindGitHubUser(ctx context.Context, userID uint64, ghUser *GitHubUser) (*UserView, error) {
+	owner, err := a.users.FindByIdentity(ctx, "github", ghUser.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if owner != nil && owner.ID != userID {
+		return nil, &InputError{Status: 409, Message: "该 GitHub 账号已绑定到其他站内账号"}
+	}
+
+	ident, err := a.users.FindIdentityByUser(ctx, userID, "github")
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if ident != nil && ident.ExternalID != ghUser.ID {
+		return nil, &InputError{Status: 409, Message: "当前账号已绑定其他 GitHub 账号，请先解除绑定"}
+	}
+	if ident == nil {
+		if linkErr := a.users.LinkIdentity(ctx, &model.UserIdentity{
+			UserID:        userID,
+			Provider:      "github",
+			ExternalID:    ghUser.ID,
+			ExternalLogin: ghUser.Login,
+		}); linkErr != nil {
+			if errors.Is(linkErr, store.ErrConflict) {
+				return nil, &InputError{Status: 409, Message: "该 GitHub 账号或当前账号已存在冲突绑定"}
+			}
+			return nil, linkErr
+		}
+	}
+
+	user, err := a.users.FindByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, &InputError{Status: 404, Message: "用户不存在"}
+		}
+		return nil, err
+	}
+	view, err := a.BuildUserView(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	return &view, nil
+}
+
+// UnbindGitHub 解除当前账号的 GitHub 绑定；为防锁死账号，要求账号必须已绑定真实邮箱并设置本地密码。
+func (a *Authenticator) UnbindGitHub(ctx context.Context, userID uint64) (*UserView, error) {
+	user, err := a.users.FindByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, &InputError{Status: 404, Message: "用户不存在"}
+		}
+		return nil, err
+	}
+	if _, err := a.users.FindIdentityByUser(ctx, userID, "github"); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, &InputError{Status: 400, Message: "当前账号尚未绑定 GitHub"}
+		}
+		return nil, err
+	}
+	if IsPlaceholderEmail(user.Email) || user.PasswordHash == "" {
+		return nil, &InputError{Status: 400, Message: "请先绑定邮箱并设置登录密码后再解绑 GitHub，避免账号无法登录"}
+	}
+	if err := a.users.UnlinkIdentity(ctx, userID, "github"); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, &InputError{Status: 400, Message: "当前账号尚未绑定 GitHub"}
+		}
+		return nil, err
+	}
+	view, err := a.BuildUserView(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	return &view, nil
 }
 
 func (a *Authenticator) loginWithGitHubUser(ctx context.Context, ghUser *GitHubUser) (*LoginResult, error) {
@@ -662,13 +1093,25 @@ func (a *Authenticator) loginWithGitHubUser(ctx context.Context, ghUser *GitHubU
 			return nil, findErr
 		}
 		if existing != nil {
-			if linkErr := a.users.LinkIdentity(ctx, &model.UserIdentity{
-				UserID:        existing.ID,
-				Provider:      "github",
-				ExternalID:    ghUser.ID,
-				ExternalLogin: ghUser.Login,
-			}); linkErr != nil && !errors.Is(linkErr, store.ErrConflict) {
-				return nil, linkErr
+			boundIdent, idErr := a.users.FindIdentityByUser(ctx, existing.ID, "github")
+			if idErr != nil && !errors.Is(idErr, store.ErrNotFound) {
+				return nil, idErr
+			}
+			if boundIdent != nil && boundIdent.ExternalID != ghUser.ID {
+				return nil, &InputError{Status: 409, Message: "该邮箱对应的账号已绑定其他 GitHub 账号，请使用原方式登录后在个人资料中调整绑定"}
+			}
+			if boundIdent == nil {
+				if linkErr := a.users.LinkIdentity(ctx, &model.UserIdentity{
+					UserID:        existing.ID,
+					Provider:      "github",
+					ExternalID:    ghUser.ID,
+					ExternalLogin: ghUser.Login,
+				}); linkErr != nil {
+					if errors.Is(linkErr, store.ErrConflict) {
+						return nil, &InputError{Status: 409, Message: "该 GitHub 账号或邮箱已绑定其他站内账号"}
+					}
+					return nil, linkErr
+				}
 			}
 			user = existing
 		}
@@ -686,9 +1129,13 @@ func (a *Authenticator) loginWithGitHubUser(ctx context.Context, ghUser *GitHubU
 	if err != nil {
 		return nil, err
 	}
+	view, err := a.BuildUserView(ctx, user)
+	if err != nil {
+		return nil, err
+	}
 	return &LoginResult{
 		Token: token,
-		User:  ToUserView(user),
+		User:  view,
 	}, nil
 }
 

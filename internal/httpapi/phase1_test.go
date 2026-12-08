@@ -363,3 +363,355 @@ func TestRequestOriginRejectsUntrustedForwardedHost(t *testing.T) {
 		t.Fatalf("未启用 TrustedProxy 时不应采信 X-Forwarded-Host，got %s", res.Body())
 	}
 }
+
+func TestPhase1BidirectionalAccountBindingHTTP(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试库失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("表迁移失败: %v", err)
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	var currentGHID = int64(7001)
+	var currentGHLogin = "email-gh-user"
+	var currentGHEmail = ""
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-bind-http",
+				"user_code":        "ABCD-9999",
+				"verification_uri": "https://github.com/login/device",
+				"expires_in":       900,
+				"interval":         1,
+			})
+		case "/login/oauth/access_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-http-bind"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    currentGHID,
+				"login": currentGHLogin,
+				"name":  "GH User",
+				"email": currentGHEmail,
+			})
+		case "/user/emails":
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ghServer.Close)
+
+	cipher, _ := secret.NewAESGCMCipher("http-bind-test-key")
+	users := store.NewUserStore(db)
+	admin := store.NewAdminStore(db)
+	sessions := auth.NewRedisSessionStore(rdb)
+	capture := &testCodeCapture{}
+	authenticator := auth.NewAuthenticator(users, admin, sessions, capture, cipher, auth.NewGitHubClient(ghServer.URL, ghServer.URL), time.Hour)
+	srv := NewServer("127.0.0.1:0", &Deps{
+		Users:     users,
+		Admin:     admin,
+		Auth:      authenticator,
+		PublicURL: "http://127.0.0.1:8080",
+	})
+
+	// 1. 邮箱注册管理员并开启 GitHub Device Flow
+	_, _ = doJSONRequest(t, srv, "POST", "/api/auth/email-code", "", map[string]string{"email": "emailuser@example.com"})
+	status, regBody := doJSONRequest(t, srv, "POST", "/api/auth/register", "", map[string]string{
+		"username":  "emailuser",
+		"email":     "emailuser@example.com",
+		"password":  "pass1234",
+		"emailCode": capture.code,
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("注册失败: %d %s", status, regBody)
+	}
+	var emailLogin auth.LoginResult
+	_ = json.Unmarshal(regBody, &emailLogin)
+	if !emailLogin.User.EmailBound || !emailLogin.User.HasPassword || emailLogin.User.GitHub != nil {
+		t.Fatalf("初始 UserView 字段异常: %+v", emailLogin.User)
+	}
+
+	status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/github-auth", emailLogin.Token, map[string]any{
+		"enabled":  true,
+		"clientId": auth.DefaultGitHubClientID,
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("开启 GitHub 登录失败: %d", status)
+	}
+
+	// 2. 邮箱用户通过 Device Flow 绑定 GitHub -> 查询 /users/me -> 解绑
+	status, startBody := doJSONRequest(t, srv, "POST", "/api/users/me/github/device/start", emailLogin.Token, nil)
+	if status != consts.StatusOK || !bytes.Contains(startBody, []byte(`"ABCD-9999"`)) {
+		t.Fatalf("启动 GitHub 设备绑定失败: %d %s", status, startBody)
+	}
+	status, pollBody := doJSONRequest(t, srv, "POST", "/api/users/me/github/device/poll", emailLogin.Token, map[string]string{
+		"deviceCode": "dev-bind-http",
+	})
+	if status != consts.StatusOK || !bytes.Contains(pollBody, []byte(`"email-gh-user"`)) {
+		t.Fatalf("轮询 GitHub 设备绑定失败: %d %s", status, pollBody)
+	}
+	status, meBody := doJSONRequest(t, srv, "GET", "/api/users/me", emailLogin.Token, nil)
+	if status != consts.StatusOK || !bytes.Contains(meBody, []byte(`"email-gh-user"`)) || !bytes.Contains(meBody, []byte(`"emailBound":true`)) {
+		t.Fatalf("/users/me 应包含 GitHub 绑定状态: %d %s", status, meBody)
+	}
+
+	status, unbindBody := doJSONRequest(t, srv, "DELETE", "/api/users/me/github", emailLogin.Token, nil)
+	if status != consts.StatusOK || !bytes.Contains(unbindBody, []byte(`"github":null`)) {
+		t.Fatalf("解绑 GitHub 失败: %d %s", status, unbindBody)
+	}
+
+	// 3. 开启 Web OAuth：邮箱用户绑定（含无 Bearer 拒绝校验）
+	status, _ = doJSONRequest(t, srv, "PUT", "/api/admin/github-auth", emailLogin.Token, map[string]any{
+		"enabled":      true,
+		"clientId":     auth.DefaultGitHubClientID,
+		"clientSecret": "sec-http-bind",
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("开启 GitHub Web OAuth 失败: %d", status)
+	}
+	status, authzBody := doJSONRequest(t, srv, "POST", "/api/users/me/github/oauth/authorize", emailLogin.Token, map[string]string{
+		"redirect": "/settings",
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("发起 OAuth 绑定失败: %d %s", status, authzBody)
+	}
+	var bindAuthz auth.GitHubOAuthAuthorizeResult
+	_ = json.Unmarshal(authzBody, &bindAuthz)
+
+	// 无令牌调用绑定回调应返回 403
+	status, _ = doJSONRequest(t, srv, "POST", "/api/auth/github/oauth/callback", "", map[string]string{
+		"code":  "oauth-code",
+		"state": bindAuthz.State,
+	})
+	if status != consts.StatusForbidden {
+		t.Fatalf("未携带登录令牌兑换绑定回调应返回 403，got %d", status)
+	}
+
+	// 重新发起并携带同用户令牌完成绑定
+	_, authzBody2 := doJSONRequest(t, srv, "POST", "/api/users/me/github/oauth/authorize", emailLogin.Token, map[string]string{
+		"redirect": "/settings",
+	})
+	var bindAuthz2 auth.GitHubOAuthAuthorizeResult
+	_ = json.Unmarshal(authzBody2, &bindAuthz2)
+	status, cbBindBody := doJSONRequest(t, srv, "POST", "/api/auth/github/oauth/callback", emailLogin.Token, map[string]string{
+		"code":  "oauth-code",
+		"state": bindAuthz2.State,
+	})
+	if status != consts.StatusOK || !bytes.Contains(cbBindBody, []byte(`"action":"bind"`)) || !bytes.Contains(cbBindBody, []byte(`"email-gh-user"`)) {
+		t.Fatalf("OAuth 绑定回调失败: %d %s", status, cbBindBody)
+	}
+
+	// 4. GitHub 新注册用户（无真实邮箱与密码）：解绑拦截 -> 绑定邮箱与密码 -> 邮箱登录 -> 成功解绑
+	currentGHID = 7002
+	currentGHLogin = "ghonly-http"
+	_, loginAuthzBody := doJSONRequest(t, srv, "POST", "/api/auth/github/oauth/authorize", "", map[string]string{
+		"redirect": "/dashboard",
+	})
+	var loginAuthz auth.GitHubOAuthAuthorizeResult
+	_ = json.Unmarshal(loginAuthzBody, &loginAuthz)
+	status, ghCbBody := doJSONRequest(t, srv, "POST", "/api/auth/github/oauth/callback", "", map[string]string{
+		"code":  "oauth-code-login",
+		"state": loginAuthz.State,
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("GitHub 用户登录建号失败: %d %s", status, ghCbBody)
+	}
+	var ghLoginCb auth.GitHubOAuthCallbackResult
+	_ = json.Unmarshal(ghCbBody, &ghLoginCb)
+	ghToken := ghLoginCb.Login.Token
+	if ghLoginCb.Login.User.EmailBound || ghLoginCb.Login.User.HasPassword || ghLoginCb.Login.User.GitHub == nil {
+		t.Fatalf("GitHub 新建用户初始绑定态异常: %+v", ghLoginCb.Login.User)
+	}
+
+	// 未绑定真实邮箱前拒绝解绑 GitHub
+	status, _ = doJSONRequest(t, srv, "DELETE", "/api/users/me/github", ghToken, nil)
+	if status != consts.StatusBadRequest {
+		t.Fatalf("未绑定邮箱和密码前解绑 GitHub 应返回 400，got %d", status)
+	}
+
+	// 发送绑定邮箱验证码并完成邮箱+密码绑定
+	status, _ = doJSONRequest(t, srv, "POST", "/api/users/me/email-code", ghToken, map[string]string{
+		"email": "ghonly@example.com",
+	})
+	if status != consts.StatusNoContent {
+		t.Fatalf("发送绑定邮箱验证码失败: %d", status)
+	}
+	status, bindEmailBody := doJSONRequest(t, srv, "POST", "/api/users/me/email", ghToken, map[string]string{
+		"email":     "ghonly@example.com",
+		"emailCode": capture.code,
+		"password":  "ghpass123",
+	})
+	if status != consts.StatusOK || !bytes.Contains(bindEmailBody, []byte(`"emailBound":true`)) || !bytes.Contains(bindEmailBody, []byte(`"hasPassword":true`)) {
+		t.Fatalf("绑定邮箱与密码失败: %d %s", status, bindEmailBody)
+	}
+
+	// 绑定后可使用邮箱+密码登录，也可安全解绑 GitHub
+	status, _ = doJSONRequest(t, srv, "POST", "/api/auth/login", "", map[string]string{
+		"account":  "ghonly@example.com",
+		"password": "ghpass123",
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("绑定邮箱和密码后登录失败: %d", status)
+	}
+	status, _ = doJSONRequest(t, srv, "DELETE", "/api/users/me/github", ghToken, nil)
+	if status != consts.StatusOK {
+		t.Fatalf("绑定邮箱和密码后解绑 GitHub 失败: %d", status)
+	}
+}
+
+func TestPhase1BidirectionalBindingEdgeHTTP(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试库失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("表迁移失败: %v", err)
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-bind-admin",
+				"user_code":        "ADMN-1111",
+				"verification_uri": "https://github.com/login/device",
+				"expires_in":       900,
+				"interval":         1,
+			})
+		case "/login/oauth/access_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-edge-http"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    int64(8801),
+				"login": "admin-gh-user",
+				"name":  "Admin GH",
+			})
+		case "/user/emails":
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ghServer.Close)
+
+	cipher, _ := secret.NewAESGCMCipher("http-edge-test-key")
+	users := store.NewUserStore(db)
+	admin := store.NewAdminStore(db)
+	sessions := auth.NewRedisSessionStore(rdb)
+	capture := &testCodeCapture{}
+	authenticator := auth.NewAuthenticator(users, admin, sessions, capture, cipher, auth.NewGitHubClient(ghServer.URL, ghServer.URL), time.Hour)
+	srv := NewServer("127.0.0.1:0", &Deps{
+		Users:     users,
+		Admin:     admin,
+		Auth:      authenticator,
+		PublicURL: "http://127.0.0.1:8080",
+	})
+
+	// 注册管理员 Alice 与普通用户 Bob
+	_, _ = doJSONRequest(t, srv, "POST", "/api/auth/email-code", "", map[string]string{"email": "alice@example.com"})
+	status, regAliceBody := doJSONRequest(t, srv, "POST", "/api/auth/register", "", map[string]string{
+		"username": "aliceadmin", "email": "alice@example.com", "password": "pass1234", "emailCode": capture.code,
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("注册 Alice 失败: %d %s", status, regAliceBody)
+	}
+	var aliceLogin auth.LoginResult
+	_ = json.Unmarshal(regAliceBody, &aliceLogin)
+
+	_, _ = doJSONRequest(t, srv, "POST", "/api/auth/email-code", "", map[string]string{"email": "bob@example.com"})
+	status, regBobBody := doJSONRequest(t, srv, "POST", "/api/auth/register", "", map[string]string{
+		"username": "bobuser", "email": "bob@example.com", "password": "pass1234", "emailCode": capture.code,
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("注册 Bob 失败: %d %s", status, regBobBody)
+	}
+	var bobLogin auth.LoginResult
+	_ = json.Unmarshal(regBobBody, &bobLogin)
+
+	// 启用 GitHub Device Flow 并绑定到 Alice
+	_, _ = doJSONRequest(t, srv, "PUT", "/api/admin/github-auth", aliceLogin.Token, map[string]any{
+		"enabled": true, "clientId": auth.DefaultGitHubClientID,
+	})
+	_, _ = doJSONRequest(t, srv, "POST", "/api/users/me/github/device/start", aliceLogin.Token, nil)
+	status, _ = doJSONRequest(t, srv, "POST", "/api/users/me/github/device/poll", aliceLogin.Token, map[string]string{
+		"deviceCode": "dev-bind-admin",
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("Alice 绑定 GitHub 失败: %d", status)
+	}
+
+	// PUT /api/users/me 应保留 emailBound、hasPassword 与 github 字段
+	status, updateMeBody := doJSONRequest(t, srv, "PUT", "/api/users/me", aliceLogin.Token, map[string]any{
+		"displayName":        "Alice Updated",
+		"avatarUrl":          "https://example.com/a.png",
+		"primaryLanguage":    "zh_cn",
+		"secondaryLanguages": []string{"en_us"},
+	})
+	if status != consts.StatusOK {
+		t.Fatalf("更新个人资料失败: %d %s", status, updateMeBody)
+	}
+	var updatedMe auth.UserView
+	_ = json.Unmarshal(updateMeBody, &updatedMe)
+	if !updatedMe.EmailBound || !updatedMe.HasPassword || updatedMe.GitHub == nil || updatedMe.GitHub.Login != "admin-gh-user" {
+		t.Fatalf("PUT /api/users/me 丢失绑定字段: %+v", updatedMe)
+	}
+
+	// GET /api/admin/users 应准确返回各用户的 github 绑定态
+	status, adminUsersBody := doJSONRequest(t, srv, "GET", "/api/admin/users", aliceLogin.Token, nil)
+	if status != consts.StatusOK {
+		t.Fatalf("获取管理员用户列表失败: %d %s", status, adminUsersBody)
+	}
+	var adminUsers []auth.UserView
+	_ = json.Unmarshal(adminUsersBody, &adminUsers)
+	if len(adminUsers) != 2 {
+		t.Fatalf("期望 2 名用户，got %d", len(adminUsers))
+	}
+	var foundAliceGH, foundBobNil bool
+	for _, u := range adminUsers {
+		if u.Username == "aliceadmin" && u.GitHub != nil && u.GitHub.Login == "admin-gh-user" {
+			foundAliceGH = true
+		}
+		if u.Username == "bobuser" && u.GitHub == nil {
+			foundBobNil = true
+		}
+	}
+	if !foundAliceGH || !foundBobNil {
+		t.Fatalf("GET /api/admin/users github 字段异常: %+v", adminUsers)
+	}
+
+	// 已有密码的用户调用 POST /api/users/me/email 传 password 必须返回 400
+	_, _ = doJSONRequest(t, srv, "POST", "/api/users/me/email-code", bobLogin.Token, map[string]string{"email": "bob2@example.com"})
+	status, _ = doJSONRequest(t, srv, "POST", "/api/users/me/email", bobLogin.Token, map[string]string{
+		"email": "bob2@example.com", "emailCode": capture.code, "password": "newpassword1",
+	})
+	if status != consts.StatusBadRequest {
+		t.Fatalf("已有密码用户绑定邮箱传 password 应返回 400，got %d", status)
+	}
+
+	// 开启 Web OAuth：用 Alice 的令牌兑换 Bob 发起的绑定 state 必须返回 403
+	_, _ = doJSONRequest(t, srv, "PUT", "/api/admin/github-auth", aliceLogin.Token, map[string]any{
+		"enabled": true, "clientId": auth.DefaultGitHubClientID, "clientSecret": "edge-sec",
+	})
+	_, bobAuthzBody := doJSONRequest(t, srv, "POST", "/api/users/me/github/oauth/authorize", bobLogin.Token, map[string]string{
+		"redirect": "/settings",
+	})
+	var bobAuthz auth.GitHubOAuthAuthorizeResult
+	_ = json.Unmarshal(bobAuthzBody, &bobAuthz)
+	status, _ = doJSONRequest(t, srv, "POST", "/api/auth/github/oauth/callback", aliceLogin.Token, map[string]string{
+		"code": "oauth-cross", "state": bobAuthz.State,
+	})
+	if status != consts.StatusForbidden {
+		t.Fatalf("跨用户兑换 OAuth 绑定回调应返回 403，got %d", status)
+	}
+}
+

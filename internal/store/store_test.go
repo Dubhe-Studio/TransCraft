@@ -146,3 +146,73 @@ func TestAdminStoreSettingsAndSiteGroups(t *testing.T) {
 		t.Fatalf("删除后用户组列表应为空: got (%+v, %v)", afterDelete, err)
 	}
 }
+
+func TestUserStoreIdentityBindingAndEmailUpdate(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	users := NewUserStore(db)
+
+	alice := &model.User{Username: "alice", Email: "alice@example.com", PasswordHash: "h1", DisplayName: "Alice"}
+	bob := &model.User{Username: "bob", Email: "bob@example.com", PasswordHash: "", DisplayName: "Bob"}
+	if err := users.Create(ctx, alice); err != nil {
+		t.Fatalf("创建 alice 失败: %v", err)
+	}
+	if err := users.Create(ctx, bob); err != nil {
+		t.Fatalf("创建 bob 失败: %v", err)
+	}
+
+	if err := users.LinkIdentity(ctx, &model.UserIdentity{
+		UserID:        alice.ID,
+		Provider:      "github",
+		ExternalID:    "gh-1",
+		ExternalLogin: "alice-gh",
+	}); err != nil {
+		t.Fatalf("绑定身份失败: %v", err)
+	}
+
+	ident, err := users.FindIdentityByUser(ctx, alice.ID, "github")
+	if err != nil || ident.ExternalID != "gh-1" || ident.ExternalLogin != "alice-gh" {
+		t.Fatalf("按用户查询外部身份异常: (%+v, %v)", ident, err)
+	}
+
+	// 同一用户不可在同一提供商下重复绑定第二个外部账号
+	if err := users.LinkIdentity(ctx, &model.UserIdentity{
+		UserID:        alice.ID,
+		Provider:      "github",
+		ExternalID:    "gh-2",
+		ExternalLogin: "alice-gh-2",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("同一用户重复绑定同一提供商期望 ErrConflict，got %v", err)
+	}
+
+	// 同一外部账号不可绑定给其他本地用户
+	if err := users.LinkIdentity(ctx, &model.UserIdentity{
+		UserID:        bob.ID,
+		Provider:      "github",
+		ExternalID:    "gh-1",
+		ExternalLogin: "alice-gh",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("跨账号重复绑定外部身份期望 ErrConflict，got %v", err)
+	}
+
+	// 邮箱冲突应拒绝更新
+	if _, err := users.UpdateEmailAndPassword(ctx, bob.ID, "Alice@Example.com", "h2"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("更新为已占用邮箱期望 ErrConflict，got %v", err)
+	}
+
+	updatedBob, err := users.UpdateEmailAndPassword(ctx, bob.ID, "bob-new@example.com", "h2")
+	if err != nil || updatedBob.Email != "bob-new@example.com" || updatedBob.PasswordHash != "h2" {
+		t.Fatalf("更新邮箱与密码异常: (%+v, %v)", updatedBob, err)
+	}
+
+	if err := users.UnlinkIdentity(ctx, alice.ID, "github"); err != nil {
+		t.Fatalf("解绑身份失败: %v", err)
+	}
+	if _, err := users.FindIdentityByUser(ctx, alice.ID, "github"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("解绑后应返回 ErrNotFound，got %v", err)
+	}
+	if err := users.UnlinkIdentity(ctx, alice.ID, "github"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("重复解绑应返回 ErrNotFound，got %v", err)
+	}
+}
+

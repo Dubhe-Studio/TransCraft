@@ -17,6 +17,8 @@ var (
 	ErrInvalidInvite = errors.New("邀请码无效或已被使用")
 	// ErrLastOwner 表示站点至少需保留一名 owner，拒绝将最后一名所有者降级。
 	ErrLastOwner = errors.New("必须保留至少一名站点所有者")
+	// ErrPasswordAlreadySet 表示账号已存在本地密码，不允许通过绑定邮箱入口直接覆盖密码。
+	ErrPasswordAlreadySet = errors.New("当前账号已设置密码")
 )
 
 // ProfilePatch 描述用户主动更新个人资料时允许修改的字段。
@@ -71,10 +73,18 @@ type UserStore interface {
 	FindByAccount(ctx context.Context, account string) (*model.User, error)
 	// FindByIdentity 通过外部身份提供商及外部账号 ID 查找已绑定的本地用户。
 	FindByIdentity(ctx context.Context, provider, externalID string) (*model.User, error)
+	// FindIdentityByUser 查询指定用户在某个外部身份提供商下的绑定记录。
+	FindIdentityByUser(ctx context.Context, userID uint64, provider string) (*model.UserIdentity, error)
+	// ListIdentitiesByProvider 批量读取指定外部身份提供商的全部绑定记录，避免管理列表产生 N+1 查询。
+	ListIdentitiesByProvider(ctx context.Context, provider string) ([]model.UserIdentity, error)
 	// LinkIdentity 建立本地账号与外部身份提供商的绑定关系。
 	LinkIdentity(ctx context.Context, identity *model.UserIdentity) error
+	// UnlinkIdentity 解除本地账号与指定外部身份提供商的绑定关系。
+	UnlinkIdentity(ctx context.Context, userID uint64, provider string) error
 	// UpdateProfile 更新用户显示名、头像与语言偏好。
 	UpdateProfile(ctx context.Context, userID uint64, patch ProfilePatch) (*model.User, error)
+	// UpdateEmailAndPassword 在单事务内更新用户邮箱，并在原密码为空且提供新口令哈希时设置初始登录密码。
+	UpdateEmailAndPassword(ctx context.Context, userID uint64, email, passwordHash string) (*model.User, error)
 	// UpdatePasswordHash 覆盖保存新口令的 Argon2id 哈希摘要。
 	UpdatePasswordHash(ctx context.Context, userID uint64, passwordHash string) error
 	// UpdateRole 在事务内调整用户角色，并保护全站最后一名所有者不被降级。

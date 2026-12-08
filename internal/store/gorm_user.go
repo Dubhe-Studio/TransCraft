@@ -179,9 +179,41 @@ func (s *gormUserStore) FindByIdentity(ctx context.Context, provider, externalID
 	return s.FindByID(ctx, identity.UserID)
 }
 
+func (s *gormUserStore) FindIdentityByUser(ctx context.Context, userID uint64, provider string) (*model.UserIdentity, error) {
+	var identity model.UserIdentity
+	err := s.db.WithContext(ctx).
+		Where("user_id = ? AND provider = ?", userID, provider).
+		First(&identity).Error
+	if err != nil {
+		return nil, translateError(err)
+	}
+	return &identity, nil
+}
+
+func (s *gormUserStore) ListIdentitiesByProvider(ctx context.Context, provider string) ([]model.UserIdentity, error) {
+	identities := make([]model.UserIdentity, 0)
+	if err := s.db.WithContext(ctx).Where("provider = ?", provider).Find(&identities).Error; err != nil {
+		return nil, err
+	}
+	return identities, nil
+}
+
 func (s *gormUserStore) LinkIdentity(ctx context.Context, identity *model.UserIdentity) error {
 	if err := s.db.WithContext(ctx).Create(identity).Error; err != nil {
 		return translateError(err)
+	}
+	return nil
+}
+
+func (s *gormUserStore) UnlinkIdentity(ctx context.Context, userID uint64, provider string) error {
+	res := s.db.WithContext(ctx).
+		Where("user_id = ? AND provider = ?", userID, provider).
+		Delete(&model.UserIdentity{})
+	if res.Error != nil {
+		return translateError(res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return ErrNotFound
 	}
 	return nil
 }
@@ -203,6 +235,35 @@ func (s *gormUserStore) UpdateProfile(ctx context.Context, userID uint64, patch 
 		return nil, translateError(err)
 	}
 	return &user, nil
+}
+
+func (s *gormUserStore) UpdateEmailAndPassword(ctx context.Context, userID uint64, email, passwordHash string) (*model.User, error) {
+	var updated model.User
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.First(&updated, userID).Error; err != nil {
+			return translateError(err)
+		}
+		if passwordHash != "" && updated.PasswordHash != "" {
+			return ErrPasswordAlreadySet
+		}
+		updates := map[string]any{
+			"email": strings.ToLower(strings.TrimSpace(email)),
+		}
+		if passwordHash != "" {
+			updates["password_hash"] = passwordHash
+		}
+		if err := tx.Model(&updated).Updates(updates).Error; err != nil {
+			return translateError(err)
+		}
+		if err := tx.First(&updated, userID).Error; err != nil {
+			return translateError(err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &updated, nil
 }
 
 func (s *gormUserStore) UpdatePasswordHash(ctx context.Context, userID uint64, passwordHash string) error {

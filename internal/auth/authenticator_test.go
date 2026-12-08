@@ -267,7 +267,7 @@ func TestGitHubDeviceFlowAndWebOAuth(t *testing.T) {
 		t.Fatalf("OAuth 授权地址异常: %q", authz.AuthorizeURL)
 	}
 
-	cbRes, err := auth.CompleteGitHubOAuthCallback(ctx, origin, "oauth-code-9", authz.State)
+	cbRes, err := auth.CompleteGitHubOAuthCallback(ctx, origin, "oauth-code-9", authz.State, 0)
 	if err != nil {
 		t.Fatalf("OAuth 回调兑换失败: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestGitHubDeviceFlowAndWebOAuth(t *testing.T) {
 		t.Fatalf("OAuth 回调应复用已绑定账号并清理站外跳转: %+v", cbRes)
 	}
 	// 同一个 state 不得重复使用
-	if _, err := auth.CompleteGitHubOAuthCallback(ctx, origin, "oauth-code-9", authz.State); err == nil {
+	if _, err := auth.CompleteGitHubOAuthCallback(ctx, origin, "oauth-code-9", authz.State, 0); err == nil {
 		t.Fatal("OAuth state 应一次性消费，禁止重放")
 	}
 
@@ -289,3 +289,396 @@ func TestGitHubDeviceFlowAndWebOAuth(t *testing.T) {
 		t.Fatalf("清除 Client Secret 后应切回 device_flow，got (%+v, %v)", clearedCfg, err)
 	}
 }
+
+func TestBidirectionalBindingEmailAndGitHub(t *testing.T) {
+	ctx := context.Background()
+	var currentGHID atomic.Int64
+	var currentGHLogin atomic.Value
+	var currentGHEmail atomic.Value
+	var currentGHEmailVerified atomic.Bool
+	currentGHID.Store(1001)
+	currentGHLogin.Store("alice-gh")
+	currentGHEmail.Store("")
+	currentGHEmailVerified.Store(false)
+
+	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-bind-1",
+				"user_code":        "BIND-1234",
+				"verification_uri": "https://github.com/login/device",
+				"expires_in":       900,
+				"interval":         1,
+			})
+		case "/login/oauth/access_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "ghu_tok"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    currentGHID.Load(),
+				"login": currentGHLogin.Load().(string),
+				"name":  "GH User",
+			})
+		case "/user/emails":
+			em := currentGHEmail.Load().(string)
+			if em == "" {
+				_ = json.NewEncoder(w).Encode([]any{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"email": em, "primary": true, "verified": currentGHEmailVerified.Load()},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGH.Close()
+
+	auth, sender, _ := setupAuthTestEnv(t, NewGitHubClient(mockGH.URL, mockGH.URL))
+	origin := "http://127.0.0.1:8080"
+	if _, err := auth.UpdateGitHubAdminConfig(ctx, GitHubConfigUpdate{
+		Enabled:  true,
+		ClientID: DefaultGitHubClientID,
+	}, origin); err != nil {
+		t.Fatalf("启用 GitHub 登录失败: %v", err)
+	}
+
+	// 1. 邮箱注册用户 Alice 与 Bob
+	_ = auth.SendEmailCode(ctx, "alice@example.com")
+	alice, err := auth.Register(ctx, RegisterInput{
+		Username: "alice", Email: "alice@example.com", Password: "password1", EmailCode: sender.lastCode,
+	})
+	if err != nil {
+		t.Fatalf("注册 alice 失败: %v", err)
+	}
+	if !alice.User.EmailBound || !alice.User.HasPassword || alice.User.GitHub != nil {
+		t.Fatalf("邮箱注册用户初始绑定状态异常: %+v", alice.User)
+	}
+
+	_ = auth.SendEmailCode(ctx, "bob@example.com")
+	bob, err := auth.Register(ctx, RegisterInput{
+		Username: "bob", Email: "bob@example.com", Password: "password1", EmailCode: sender.lastCode,
+	})
+	if err != nil {
+		t.Fatalf("注册 bob 失败: %v", err)
+	}
+
+	// 2. Alice 通过 Device Flow 绑定 GitHub
+	devStart, err := auth.StartBindGitHubDeviceFlow(ctx, alice.User.ID)
+	if err != nil || devStart.UserCode != "BIND-1234" {
+		t.Fatalf("发起设备流绑定失败: (%+v, %v)", devStart, err)
+	}
+	bindPoll, err := auth.PollBindGitHubDeviceFlow(ctx, alice.User.ID, devStart.DeviceCode)
+	if err != nil || bindPoll.Status != "authorized" || bindPoll.User == nil || bindPoll.User.GitHub == nil || bindPoll.User.GitHub.Login != "alice-gh" {
+		t.Fatalf("设备流绑定结果异常: (%+v, %v)", bindPoll, err)
+	}
+
+	// 绑定后可直接用 GitHub 登录同一本地账号
+	ghLoginStart, _ := auth.StartGitHubDeviceFlow(ctx)
+	ghLoginPoll, err := auth.PollGitHubDeviceFlow(ctx, ghLoginStart.DeviceCode)
+	if err != nil || ghLoginPoll.Login == nil || ghLoginPoll.Login.User.ID != alice.User.ID {
+		t.Fatalf("已绑定用户通过 GitHub 登录应落入原账号，got (%+v, %v)", ghLoginPoll, err)
+	}
+
+	// Bob 不可绑定已被 Alice 占用的同一 GitHub 账号
+	bobStart, _ := auth.StartBindGitHubDeviceFlow(ctx, bob.User.ID)
+	if _, err := auth.PollBindGitHubDeviceFlow(ctx, bob.User.ID, bobStart.DeviceCode); err == nil {
+		t.Fatal("不应允许将已被他人绑定的 GitHub 账号绑定到第二个用户")
+	} else {
+		var inputErr *InputError
+		if !errors.As(err, &inputErr) || inputErr.Status != 409 {
+			t.Fatalf("冲突绑定应返回 409，got %v", err)
+		}
+	}
+
+	// Alice 解绑 GitHub 后，切换 Web OAuth 重新绑定（含防 CSRF 校验）
+	unbound, err := auth.UnbindGitHub(ctx, alice.User.ID)
+	if err != nil || unbound.GitHub != nil {
+		t.Fatalf("Alice 已有邮箱与密码，应允许解绑 GitHub: (%+v, %v)", unbound, err)
+	}
+
+	sec := "oauth-secret"
+	_, _ = auth.UpdateGitHubAdminConfig(ctx, GitHubConfigUpdate{
+		Enabled: true, ClientID: DefaultGitHubClientID, ClientSecret: &sec,
+	}, origin)
+	bindAuthz, err := auth.StartBindGitHubOAuthAuthorize(ctx, alice.User.ID, origin, "/settings")
+	if err != nil {
+		t.Fatalf("发起 Web OAuth 绑定失败: %v", err)
+	}
+	// 未登录或他人会话兑换绑定 state 必须被拒绝
+	if _, err := auth.CompleteGitHubOAuthCallback(ctx, origin, "code-1", bindAuthz.State, bob.User.ID); err == nil {
+		t.Fatal("非发起绑定的用户不应能兑换绑定 state")
+	} else {
+		var inputErr *InputError
+		if !errors.As(err, &inputErr) || inputErr.Status != 403 {
+			t.Fatalf("绑定 CSRF 校验应返回 403，got %v", err)
+		}
+	}
+	bindAuthz2, _ := auth.StartBindGitHubOAuthAuthorize(ctx, alice.User.ID, origin, "/settings")
+	cbBind, err := auth.CompleteGitHubOAuthCallback(ctx, origin, "code-2", bindAuthz2.State, alice.User.ID)
+	if err != nil || cbBind.Action != "bind" || cbBind.RedirectPath != "/settings" || cbBind.Login.User.GitHub == nil {
+		t.Fatalf("Web OAuth 绑定结果异常: (%+v, %v)", cbBind, err)
+	}
+
+	// 验证同邮箱已有不同 GitHub 身份时拒绝自动覆盖/登录
+	currentGHID.Store(2002)
+	currentGHLogin.Store("other-gh")
+	currentGHEmail.Store("alice@example.com")
+	currentGHEmailVerified.Store(true)
+	loginAuthz, _ := auth.StartGitHubOAuthAuthorize(ctx, origin, "/dashboard")
+	if _, err := auth.CompleteGitHubOAuthCallback(ctx, origin, "code-3", loginAuthz.State, 0); err == nil {
+		t.Fatal("邮箱匹配的账号已绑定其他 GitHub 身份时应拒绝登录")
+	} else {
+		var inputErr *InputError
+		if !errors.As(err, &inputErr) || inputErr.Status != 409 {
+			t.Fatalf("期望 409 冲突错误，got %v", err)
+		}
+	}
+
+	// 3. GitHub 注册用户（无真实邮箱与密码）绑定邮箱、设置密码与安全解绑 GitHub
+	currentGHID.Store(3003)
+	currentGHLogin.Store("ghonly")
+	currentGHEmail.Store("")
+	currentGHEmailVerified.Store(false)
+	ghOnlyAuthz, _ := auth.StartGitHubOAuthAuthorize(ctx, origin, "/dashboard")
+	ghOnlyLogin, err := auth.CompleteGitHubOAuthCallback(ctx, origin, "code-4", ghOnlyAuthz.State, 0)
+	if err != nil {
+		t.Fatalf("GitHub 新建账号登录失败: %v", err)
+	}
+	if ghOnlyLogin.Login.User.EmailBound || ghOnlyLogin.Login.User.HasPassword || ghOnlyLogin.Login.User.GitHub == nil {
+		t.Fatalf("GitHub 新建无邮箱账号状态异常: %+v", ghOnlyLogin.Login.User)
+	}
+
+	// 未绑定真实邮箱和密码前禁止解绑 GitHub
+	if _, err := auth.UnbindGitHub(ctx, ghOnlyLogin.Login.User.ID); err == nil {
+		t.Fatal("未设置邮箱与密码前解绑 GitHub 应被拒绝")
+	}
+
+	// 不可绑定已被占用的邮箱
+	if err := auth.SendBindEmailCode(ctx, ghOnlyLogin.Login.User.ID, "alice@example.com"); err == nil {
+		t.Fatal("已占用邮箱应拒绝发送绑定验证码")
+	}
+
+	// 发送绑定验证码并绑定真实邮箱与初始密码
+	if err := auth.SendBindEmailCode(ctx, ghOnlyLogin.Login.User.ID, "ghonly@example.com"); err != nil {
+		t.Fatalf("发送绑定邮箱验证码失败: %v", err)
+	}
+	boundView, err := auth.BindEmail(ctx, ghOnlyLogin.Login.User.ID, ghOnlyLogin.Login.Token, BindEmailInput{
+		Email:     "ghonly@example.com",
+		EmailCode: sender.lastCode,
+		Password:  "newpass123",
+	})
+	if err != nil || !boundView.EmailBound || !boundView.HasPassword || boundView.Email != "ghonly@example.com" {
+		t.Fatalf("绑定邮箱与密码结果异常: (%+v, %v)", boundView, err)
+	}
+
+	// 绑定后可使用邮箱+密码登录，且允许安全解绑 GitHub
+	emailLogin, err := auth.Login(ctx, "ghonly@example.com", "newpass123")
+	if err != nil || emailLogin.User.ID != ghOnlyLogin.Login.User.ID {
+		t.Fatalf("绑定邮箱与密码后登录失败: (%+v, %v)", emailLogin, err)
+	}
+	afterUnbind, err := auth.UnbindGitHub(ctx, ghOnlyLogin.Login.User.ID)
+	if err != nil || afterUnbind.GitHub != nil || !afterUnbind.EmailBound || !afterUnbind.HasPassword {
+		t.Fatalf("绑定邮箱密码后应允许解绑 GitHub: (%+v, %v)", afterUnbind, err)
+	}
+}
+
+func TestBidirectionalBindingEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	var currentGHID atomic.Int64
+	var currentGHLogin atomic.Value
+	currentGHID.Store(4001)
+	currentGHLogin.Store("edge-gh-1")
+
+	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-edge",
+				"user_code":        "EDGE-0001",
+				"verification_uri": "https://github.com/login/device",
+				"expires_in":       900,
+				"interval":         1,
+			})
+		case "/login/oauth/access_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "ghu_edge"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    currentGHID.Load(),
+				"login": currentGHLogin.Load().(string),
+				"name":  "Edge GH",
+			})
+		case "/user/emails":
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGH.Close()
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{TranslateError: true})
+	if err != nil {
+		t.Fatalf("打开测试 SQLite 失败: %v", err)
+	}
+	if err := model.AutoMigrate(db); err != nil {
+		t.Fatalf("自动迁移失败: %v", err)
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	cipher, err := secret.NewAESGCMCipher("edge-auth-test-key")
+	if err != nil {
+		t.Fatalf("构造加密器失败: %v", err)
+	}
+	users := store.NewUserStore(db)
+	admin := store.NewAdminStore(db)
+	sessions := NewRedisSessionStore(rdb)
+	sender := &capturedCodeSender{}
+	authenticator := NewAuthenticator(users, admin, sessions, sender, cipher, NewGitHubClient(mockGH.URL, mockGH.URL), time.Hour)
+
+	origin := "http://127.0.0.1:8080"
+	if _, err := authenticator.UpdateGitHubAdminConfig(ctx, GitHubConfigUpdate{
+		Enabled:  true,
+		ClientID: DefaultGitHubClientID,
+	}, origin); err != nil {
+		t.Fatalf("启用 GitHub 登录失败: %v", err)
+	}
+
+	// 1. 已有密码账号：绑定邮箱拒绝附带 password、拒绝占位邮箱与错误验证码，支持不改密码换绑邮箱
+	_ = authenticator.SendEmailCode(ctx, "owner@example.com")
+	owner, err := authenticator.Register(ctx, RegisterInput{
+		Username: "edgeowner", Email: "owner@example.com", Password: "password123", EmailCode: sender.lastCode,
+	})
+	if err != nil {
+		t.Fatalf("注册 owner 失败: %v", err)
+	}
+
+	// 绑定 GitHub 后重复发起 StartBind* 应返回 409
+	devStart, err := authenticator.StartBindGitHubDeviceFlow(ctx, owner.User.ID)
+	if err != nil {
+		t.Fatalf("发起设备流绑定失败: %v", err)
+	}
+	if _, err := authenticator.PollBindGitHubDeviceFlow(ctx, owner.User.ID, devStart.DeviceCode); err != nil {
+		t.Fatalf("完成设备流绑定失败: %v", err)
+	}
+	if _, err := authenticator.StartBindGitHubDeviceFlow(ctx, owner.User.ID); err == nil {
+		t.Fatal("已绑定 GitHub 时 StartBindGitHubDeviceFlow 应返回 409")
+	} else {
+		var inputErr *InputError
+		if !errors.As(err, &inputErr) || inputErr.Status != 409 {
+			t.Fatalf("期望 409，got %v", err)
+		}
+	}
+	sec := "edge-secret"
+	_, _ = authenticator.UpdateGitHubAdminConfig(ctx, GitHubConfigUpdate{
+		Enabled: true, ClientID: DefaultGitHubClientID, ClientSecret: &sec,
+	}, origin)
+	if _, err := authenticator.StartBindGitHubOAuthAuthorize(ctx, owner.User.ID, origin, "/settings"); err == nil {
+		t.Fatal("已绑定 GitHub 时 StartBindGitHubOAuthAuthorize 应返回 409")
+	} else {
+		var inputErr *InputError
+		if !errors.As(err, &inputErr) || inputErr.Status != 409 {
+			t.Fatalf("期望 409，got %v", err)
+		}
+	}
+
+	// 占位邮箱与错误验证码拒绝
+	for _, placeholder := range []string{"gh@users.noreply.github.com", "mig@migrated.transcraft.local"} {
+		if _, err := authenticator.BindEmail(ctx, owner.User.ID, owner.Token, BindEmailInput{
+			Email: placeholder, EmailCode: "123456",
+		}); err == nil {
+			t.Fatalf("BindEmail 应拒绝占位邮箱 %s", placeholder)
+		}
+	}
+	_ = authenticator.SendBindEmailCode(ctx, owner.User.ID, "owner2@example.com")
+	if _, err := authenticator.BindEmail(ctx, owner.User.ID, owner.Token, BindEmailInput{
+		Email: "owner2@example.com", EmailCode: "000000",
+	}); err == nil {
+		t.Fatal("错误验证码应拒绝绑定邮箱")
+	}
+	if _, err := authenticator.BindEmail(ctx, owner.User.ID, owner.Token, BindEmailInput{
+		Email: "owner2@example.com", EmailCode: sender.lastCode, Password: "anotherpass",
+	}); err == nil {
+		t.Fatal("已有密码账号 BindEmail 传 password 应被拒绝")
+	} else {
+		var inputErr *InputError
+		if !errors.As(err, &inputErr) || inputErr.Status != 400 {
+			t.Fatalf("期望 400，got %v", err)
+		}
+	}
+	changed, err := authenticator.BindEmail(ctx, owner.User.ID, owner.Token, BindEmailInput{
+		Email: "owner2@example.com", EmailCode: sender.lastCode,
+	})
+	if err != nil || changed.Email != "owner2@example.com" || !changed.HasPassword {
+		t.Fatalf("不修改密码换绑邮箱失败: (%+v, %v)", changed, err)
+	}
+	if _, err := authenticator.Login(ctx, "owner2@example.com", "password123"); err != nil {
+		t.Fatalf("换绑邮箱后原密码登录失败: %v", err)
+	}
+
+	// 2. 无密码 GitHub 用户设置初始密码会吊销其他会话
+	currentGHID.Store(4003)
+	currentGHLogin.Store("edge-gh-sess")
+	authz1, _ := authenticator.StartGitHubOAuthAuthorize(ctx, origin, "/dashboard")
+	sess1, err := authenticator.CompleteGitHubOAuthCallback(ctx, origin, "code-s1", authz1.State, 0)
+	if err != nil {
+		t.Fatalf("GitHub 首次登录失败: %v", err)
+	}
+	authz2, _ := authenticator.StartGitHubOAuthAuthorize(ctx, origin, "/dashboard")
+	sess2, err := authenticator.CompleteGitHubOAuthCallback(ctx, origin, "code-s2", authz2.State, 0)
+	if err != nil {
+		t.Fatalf("GitHub 第二次登录失败: %v", err)
+	}
+	if err := authenticator.SendBindEmailCode(ctx, sess1.Login.User.ID, "ghsess@example.com"); err != nil {
+		t.Fatalf("发送绑定验证码失败: %v", err)
+	}
+	if _, err := authenticator.BindEmail(ctx, sess1.Login.User.ID, sess1.Login.Token, BindEmailInput{
+		Email: "ghsess@example.com", EmailCode: sender.lastCode, Password: "initpass1",
+	}); err != nil {
+		t.Fatalf("绑定邮箱与初始密码失败: %v", err)
+	}
+	if _, err := authenticator.ResolveSession(ctx, sess1.Login.Token); err != nil {
+		t.Fatalf("当前会话应保留有效: %v", err)
+	}
+	if _, err := authenticator.ResolveSession(ctx, sess2.Login.Token); err == nil {
+		t.Fatal("设置初始密码后其他历史会话应被吊销")
+	}
+
+	// 3. 无密码 GitHub 用户通过 ChangePassword(old="", new) 设置密码后，若仍未绑定真实邮箱仍禁止解绑 GitHub
+	currentGHID.Store(4002)
+	currentGHLogin.Store("edge-gh-2")
+	authz3, _ := authenticator.StartGitHubOAuthAuthorize(ctx, origin, "/dashboard")
+	noMailUser, err := authenticator.CompleteGitHubOAuthCallback(ctx, origin, "code-nm", authz3.State, 0)
+	if err != nil {
+		t.Fatalf("GitHub 无邮箱账号登录失败: %v", err)
+	}
+	if err := authenticator.ChangePassword(ctx, noMailUser.Login.User.ID, noMailUser.Login.Token, "", "passonly1"); err != nil {
+		t.Fatalf("无密码用户首次设置密码失败: %v", err)
+	}
+	if _, err := authenticator.UnbindGitHub(ctx, noMailUser.Login.User.ID); err == nil {
+		t.Fatal("仅有密码但邮箱仍是占位地址时仍应禁止解绑 GitHub")
+	}
+	_ = authenticator.SendBindEmailCode(ctx, noMailUser.Login.User.ID, "nomailbound@example.com")
+	if _, err := authenticator.BindEmail(ctx, noMailUser.Login.User.ID, noMailUser.Login.Token, BindEmailInput{
+		Email: "nomailbound@example.com", EmailCode: sender.lastCode,
+	}); err != nil {
+		t.Fatalf("后补绑定真实邮箱失败: %v", err)
+	}
+	if afterUnbind, err := authenticator.UnbindGitHub(ctx, noMailUser.Login.User.ID); err != nil || afterUnbind.GitHub != nil {
+		t.Fatalf("补全邮箱与密码后应允许解绑 GitHub: (%+v, %v)", afterUnbind, err)
+	}
+
+	// 4. 非 JSON 或非法 purpose 的 OAuth state 必须被拒绝
+	_ = sessions.SaveOAuthState(ctx, "raw-state", "/dashboard", 5*time.Minute)
+	if _, err := authenticator.CompleteGitHubOAuthCallback(ctx, origin, "c", "raw-state", 0); err == nil {
+		t.Fatal("非 JSON 的 OAuth state 应被拒绝")
+	}
+	_ = sessions.SaveOAuthState(ctx, "bad-purpose", `{"purpose":"reset","redirectPath":"/settings"}`, 5*time.Minute)
+	if _, err := authenticator.CompleteGitHubOAuthCallback(ctx, origin, "c", "bad-purpose", 0); err == nil {
+		t.Fatal("不支持的 OAuth state purpose 应被拒绝")
+	}
+}
+

@@ -36,11 +36,22 @@ onMounted(async () => {
 
   try {
     const result = await completeGitHubOAuth(code, state)
+    if (result.action === 'bind') {
+      auth.setUser(result.login.user)
+      Message.success(t('settings.github_bound'))
+      await router.replace(safeRedirectPath(result.redirectPath || '/settings'))
+      return
+    }
+    if (auth.isLoggedIn) {
+      errorMessage.value = t('github_auth.oauth_already_logged_in')
+      processing.value = false
+      return
+    }
     auth.applyLogin(result.login)
     Message.success(t('github_auth.oauth_success'))
     await router.replace(safeRedirectPath(result.redirectPath))
   } catch (error) {
-    console.error('GitHub OAuth 回调登录失败:', error)
+    console.error('GitHub OAuth 回调失败:', error)
     errorMessage.value = error instanceof Error ? error.message : t('github_auth.oauth_failed')
     processing.value = false
   }
@@ -67,7 +78,10 @@ onMounted(async () => {
 
       <a-result v-else status="error" :title="$t('github_auth.oauth_failed')" :subtitle="errorMessage">
         <template #extra>
-          <a-button type="primary" @click="router.replace({ name: 'login' })">
+          <a-button v-if="auth.isLoggedIn" type="primary" @click="router.replace({ name: 'settings' })">
+            {{ $t('github_auth.back_to_settings') }}
+          </a-button>
+          <a-button v-else type="primary" @click="router.replace({ name: 'login' })">
             {{ $t('github_auth.back_to_login') }}
           </a-button>
         </template>
